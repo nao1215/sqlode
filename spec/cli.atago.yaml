@@ -44,7 +44,7 @@ scenarios:
   - name: init fails when config file already exists
     steps:
       - fixture:
-          file: init-existing/sqlode.yaml
+          path: init-existing/sqlode.yaml
           content: existing
       - run:
           command: ./spec/support/sqlode.sh init --output="${workdir}/init-existing/sqlode.yaml"
@@ -223,7 +223,7 @@ scenarios:
             cp test/fixtures/schema.sql "${workdir}/generate-basic/schema.sql"
             cp test/fixtures/query.sql "${workdir}/generate-basic/query.sql"
       - fixture:
-          file: generate-basic/sqlode.yaml
+          path: generate-basic/sqlode.yaml
           content: |
             version: "2"
             sql:
@@ -283,7 +283,7 @@ scenarios:
             printf '#!/bin/sh\necho "error: Syntax error" >&2\nexit 1\n' > "${workdir}/format-fails/bin/gleam"
             chmod +x "${workdir}/format-fails/bin/gleam"
       - fixture:
-          file: format-fails/sqlode.yaml
+          path: format-fails/sqlode.yaml
           content: |
             version: "2"
             sql:
@@ -327,7 +327,7 @@ scenarios:
             cp test/fixtures/schema.sql "${workdir}/autodiscover-sqlode/schema.sql"
             cp test/fixtures/query.sql "${workdir}/autodiscover-sqlode/query.sql"
       - fixture:
-          file: autodiscover-sqlode/sqlode.yaml
+          path: autodiscover-sqlode/sqlode.yaml
           content: |
             version: "2"
             sql:
@@ -367,7 +367,7 @@ scenarios:
             cp test/fixtures/schema.sql "${workdir}/autodiscover-sqlc-yaml/schema.sql"
             cp test/fixtures/query.sql "${workdir}/autodiscover-sqlc-yaml/query.sql"
       - fixture:
-          file: autodiscover-sqlc-yaml/sqlc.yaml
+          path: autodiscover-sqlc-yaml/sqlc.yaml
           content: |
             version: "2"
             sql:
@@ -399,7 +399,7 @@ scenarios:
             cp test/fixtures/schema.sql "${workdir}/autodiscover-sqlc-json/schema.sql"
             cp test/fixtures/query.sql "${workdir}/autodiscover-sqlc-json/query.sql"
       - fixture:
-          file: autodiscover-sqlc-json/sqlc.json
+          path: autodiscover-sqlc-json/sqlc.json
           content: |
             {
               "version": "2",
@@ -438,7 +438,7 @@ scenarios:
             cp test/fixtures/schema.sql "${workdir}/autodiscover-multiple/schema.sql"
             cp test/fixtures/query.sql "${workdir}/autodiscover-multiple/query.sql"
       - fixture:
-          file: autodiscover-multiple/sqlode.yaml
+          path: autodiscover-multiple/sqlode.yaml
           content: |
             version: "2"
             sql:
@@ -450,7 +450,7 @@ scenarios:
                     out: "src/db"
                     runtime: "raw"
       - fixture:
-          file: autodiscover-multiple/sqlc.yaml
+          path: autodiscover-multiple/sqlc.yaml
           content: |
             version: "2"
             sql:
@@ -822,7 +822,7 @@ scenarios:
   - name: snapshot of a verify report with several findings
     steps:
       - fixture:
-          file: report/sqlode.yaml
+          path: report/sqlode.yaml
           content: |
             version: "2"
             sql:
@@ -833,14 +833,14 @@ scenarios:
                   gleam:
                     out: "src/db"
       - fixture:
-          file: report/db/schema.sql
+          path: report/db/schema.sql
           content: |
             CREATE TABLE authors (
               id INTEGER PRIMARY KEY,
               name TEXT NOT NULL
             );
       - fixture:
-          file: report/db/query.sql
+          path: report/db/query.sql
           content: |
             -- name: GetAuthor :one
             SELECT id, name FROM authors WHERE id = ?;
