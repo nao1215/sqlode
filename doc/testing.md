@@ -6,6 +6,10 @@
 
 `gleam test` runs the gleeunit suite under `test/`. Each pipeline stage has its own file: `lexer_test.gleam`, `schema_parser_test.gleam`, `query_parser_test.gleam`, `query_analyzer_test.gleam`, `codegen_test.gleam`, `generate_test.gleam` and `verify_test.gleam`. `sqlc_compat_test.gleam` runs SQL written for sqlc. `codegen_test.gleam` also checks that the code shown in the README is what `generate` writes. Each fixed bug keeps its reproduction in the file of the stage it broke, or in a `test/regression_*_test.gleam` file.
 
+## Public API
+
+`test/public_api.txt` lists every public type, constructor and function signature, written by `scripts/public_api.py` from `gleam export package-interface`. CI and `just public-api-check` fail when the API no longer matches the file, so a removed function, a changed signature or a new constructor of `sqlode/runtime` shows up in review. After an intended change, run `just public-api-update` and commit the file.
+
 ## Generated properties
 
 `test/sqlode_metamon_test.gleam` uses metamon for the runtime value encoders (round trips, array length), the checked placeholder and slice markers (accept positive indices, reject zero and negatives, never share a prefix) and the naming helpers over random identifiers (`to_snake_case`, `to_pascal_case`, `normalize_identifier` and `singularize` are idempotent and drop separators).
@@ -31,7 +35,7 @@ String literals, quoted identifiers and the `-- name:` lines are never rewritten
 
 ## End-to-end tests
 
-`spec/cli.atago.yaml` runs the CLI (`init`, `generate`, `verify`, flags, exit codes, stdout and stderr) with atago. CI runs it on the Erlang shipment and again on the escript attached to each release (`SQLODE_BIN`). `spec/integration.atago.yaml` generates code into temporary Gleam projects under `integration_test/` and builds and tests them.
+`spec/cli.atago.yaml` runs the CLI (`init`, `generate`, `verify`, flags, exit codes, stdout and stderr) with atago. CI runs it on the Erlang shipment and again on the escript attached to each release (`SQLODE_BIN`). `spec/integration.atago.yaml` generates code into temporary Gleam projects under `integration_test/` and builds and tests them. One of them builds code that sqlode 0.36.0 generated (`integration_test/fixtures/generated_0_36_0/`) against the current runtime and runs the same tests on it as on freshly generated code, because generated code stays in a project while sqlode is upgraded within its version range.
 
 The `snapshot of ...` scenarios at the end of `spec/cli.atago.yaml` pin whole outputs to the files in `spec/snapshots/`: the top-level help, the help of every subcommand and a `verify` report with several findings. atago normalises the temporary paths. After an intended change, refresh them with `PROJECT_ROOT=$PWD atago snapshot update --parallel 1 --filter "snapshot of" spec/cli.atago.yaml` and review the diff.
 

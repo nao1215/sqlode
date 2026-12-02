@@ -37,6 +37,14 @@ test-javascript:
 lint:
   gleam run -m glinter
 
+# Compare the public API with test/public_api.txt.
+public-api-check:
+  python3 scripts/public_api.py check
+
+# Rewrite test/public_api.txt after an intended API change.
+public-api-update:
+  python3 scripts/public_api.py update
+
 e2e:
   PROJECT_ROOT="$PWD" atago run --parallel 1 ./spec
 

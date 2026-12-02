@@ -1,0 +1,33 @@
+// Public API of sqlode, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module sqlode
+  fn main() -> Nil
+
+module sqlode/runtime
+  type PlaceholderStyle
+    DollarNumbered
+    QuestionNumbered
+    QuestionPositional
+  type QueryCommand
+    One
+    Many
+    Exec
+    ExecResult
+    ExecRows
+    ExecLastId
+  type QueryInfo
+    QueryInfo(name: String, sql: String, command: QueryCommand, param_count: Int)
+  type RawQuery(a)
+    RawQuery(name: String, sql: String, command: QueryCommand, param_count: Int, placeholder_style: PlaceholderStyle, encode: fn(a) -> List(Value), slice_info: fn(a) -> List(#(Int, Int)))
+  type Value
+    Null
+    String(String)
+    Int(Int)
+    Float(Float)
+    Bool(Bool)
+    Bytes(BitArray)
+    Array(List(Value))
+  fn nullable(gleam/option.Option(a), fn(a) -> Value) -> Value
+  fn prepare(RawQuery(a), a) -> #(String, List(Value))
