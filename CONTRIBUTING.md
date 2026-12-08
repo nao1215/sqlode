@@ -6,7 +6,7 @@ You need the following tools installed:
 
 - [Gleam](https://gleam.run/) (1.14 or later; use the latest 1.x for `gleam format`, because CI checks formatting with the latest compiler)
 - Erlang/OTP (27+)
-- [atago](https://github.com/nao1215/atago) for E2E tests (`go install github.com/nao1215/atago@v0.31.0`; CI pins the version in `.github/workflows/ci.yml`)
+- [atago](https://github.com/nao1215/atago) for E2E tests (`go install github.com/nao1215/atago@latest`; CI installs the latest release)
 - [himorime](https://github.com/nao1215/himorime) for benchmarks (`go install github.com/nao1215/himorime@latest`; CI pins the version in `.github/workflows/bench.yml`)
 - [just](https://github.com/casey/just) as a task runner (optional but recommended)
 
