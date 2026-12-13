@@ -49,7 +49,7 @@ jobs:
         with:
           node-version: "22"
 
-      - uses: nao1215/setup-atago@e573acee4be10bbfc6089f3319cb406918d566fa # v0.1.6
+      - uses: nao1215/setup-atago@952c21b9196bfa87f3b457b0cd8d0c7de3cc459d # v0.1.7
 
       - name: Download dependencies
         run: gleam deps download
