@@ -887,7 +887,7 @@ pub fn extract_type_casts(
     list.try_fold(pg_casts, dict.new(), fn(d, cast) {
       case placeholder.explicit_index(cast.placeholder) {
         Some(index) ->
-          case cast_type_to_scalar(cast.cast_type) {
+          case model.parse_sql_type(cast.cast_type) {
             Ok(scalar_type) -> Ok(dict.insert(d, index, scalar_type))
             Error(Nil) -> Error(#(index, string.trim(cast.cast_type)))
           }
@@ -903,7 +903,7 @@ pub fn extract_type_casts(
   use cast_dict <- result.try(
     list.try_fold(cast_hints, pg_dict, fn(d, pair) {
       let #(index, type_name) = pair
-      case cast_type_to_scalar(type_name) {
+      case model.parse_sql_type(type_name) {
         Ok(scalar_type) -> Ok(dict.insert(d, index, scalar_type))
         Error(Nil) -> Error(#(index, string.trim(type_name)))
       }
@@ -933,7 +933,7 @@ fn scan_cast_hints(
       lexer.RParen,
       ..rest
     ] -> {
-      let index = resolve_placeholder_index(engine, raw, occurrence)
+      let index = placeholder.index_of(engine, raw, occurrence)
       scan_cast_hints(rest, engine, occurrence + 1, [
         #(index, string.lowercase(t)),
         ..acc
@@ -949,7 +949,7 @@ fn scan_cast_hints(
       lexer.RParen,
       ..rest
     ] -> {
-      let index = resolve_placeholder_index(engine, raw, occurrence)
+      let index = placeholder.index_of(engine, raw, occurrence)
       scan_cast_hints(rest, engine, occurrence + 1, [#(index, t), ..acc])
     }
     // Any other placeholder — count the occurrence but don't record a hint.
@@ -957,18 +957,6 @@ fn scan_cast_hints(
       scan_cast_hints(rest, engine, occurrence + 1, acc)
     [_, ..rest] -> scan_cast_hints(rest, engine, occurrence, acc)
   }
-}
-
-fn resolve_placeholder_index(
-  engine: model.Engine,
-  raw: String,
-  occurrence: Int,
-) -> Int {
-  placeholder.index_of(engine, raw, occurrence)
-}
-
-fn cast_type_to_scalar(type_name: String) -> Result(model.ScalarType, Nil) {
-  model.parse_sql_type(string.trim(type_name))
 }
 
 // ============================================================

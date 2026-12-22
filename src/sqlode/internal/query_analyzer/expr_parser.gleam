@@ -480,9 +480,7 @@ fn parse_primary_from(
 ) -> #(query_ir.FromItemEx, List(lexer.Token)) {
   case tokens {
     [lexer.LParen, lexer.Keyword("values"), ..rest] -> {
-      let #(_, after) =
-        token_utils.collect_paren_contents([lexer.Keyword("values"), ..rest])
-      let #(body, _) =
+      let #(body, after) =
         token_utils.collect_paren_contents([lexer.Keyword("values"), ..rest])
       parse_values_from_body(body, after, engine)
     }
@@ -1709,21 +1707,13 @@ fn parse_filter_clause(
     [lexer.Ident(word), lexer.LParen, lexer.Keyword("where"), ..rest] ->
       case string.lowercase(word) {
         "filter" -> {
-          let #(inside, after) = collect_parens_after_where(rest)
+          let #(inside, after) = token_utils.collect_paren_contents(rest)
           #(Some(parse_expr(inside, engine)), after)
         }
         _ -> #(None, tokens)
       }
     _ -> #(None, tokens)
   }
-}
-
-fn collect_parens_after_where(
-  tokens: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  // `rest` is already past `LParen` `where`, so depth is 1 and current
-  // contents are the WHERE predicate tokens until the matching RParen.
-  token_utils.collect_paren_contents(tokens)
 }
 
 fn parse_over_clause(
@@ -1751,9 +1741,10 @@ fn parse_window_spec(
   tokens: List(lexer.Token),
   engine: model.Engine,
 ) -> query_ir.WindowSpec {
-  let #(_name_skipped, rest) = case tokens {
-    [lexer.Ident(_), ..rest] -> #(True, rest)
-    _ -> #(False, tokens)
+  // A leading identifier names a base window, which is not followed.
+  let rest = case tokens {
+    [lexer.Ident(_), ..rest] -> rest
+    _ -> tokens
   }
   let #(partition_by, rest2) = case rest {
     [lexer.Keyword("partition"), lexer.Keyword("by"), ..more] -> {

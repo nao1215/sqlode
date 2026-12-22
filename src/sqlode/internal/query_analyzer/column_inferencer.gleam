@@ -17,7 +17,6 @@ type ExtractedColumn {
   ExtractedColumn(
     name: String,
     source_table: Option(String),
-    expression: Option(String),
     expression_tokens: Option(List(lexer.Token)),
   )
 }
@@ -70,8 +69,7 @@ fn infer_columns_from_ir(
                   ))
                   let nullable_tables =
                     extract_nullable_tables(tokens, ir_tables)
-                  let select_columns =
-                    ir_select_items_to_extracted(items, ir_tables)
+                  let select_columns = ir_select_items_to_extracted(items)
                   case select_columns {
                     [] -> infer_columns_from_tokens(query_name, tokens, catalog)
                     _ ->
@@ -160,17 +158,11 @@ fn extract_ir_table_names(
 /// resolve_select_columns.
 fn ir_select_items_to_extracted(
   items: List(query_ir.SelectItem),
-  _table_names: List(String),
 ) -> List(ExtractedColumn) {
   list.flat_map(items, fn(item) {
     case item {
       query_ir.ExpressionItem(tokens: [lexer.Star], alias: _) -> [
-        ExtractedColumn(
-          name: "*",
-          source_table: None,
-          expression: None,
-          expression_tokens: None,
-        ),
+        ExtractedColumn(name: "*", source_table: None, expression_tokens: None),
       ]
       query_ir.ExpressionItem(
         tokens: [lexer.Ident(t), lexer.Dot, lexer.Star],
@@ -179,7 +171,6 @@ fn ir_select_items_to_extracted(
         ExtractedColumn(
           name: t <> ".*",
           source_table: Some(t),
-          expression: None,
           expression_tokens: None,
         ),
       ]
@@ -190,7 +181,6 @@ fn ir_select_items_to_extracted(
           ExtractedColumn(
             name: alias,
             source_table: source,
-            expression: None,
             expression_tokens: Some(stripped),
           ),
         ]
@@ -202,7 +192,6 @@ fn ir_select_items_to_extracted(
           ExtractedColumn(
             name:,
             source_table: source,
-            expression: None,
             expression_tokens: case source {
               Some(_) -> None
               None -> Some(expr_tokens)
@@ -2256,7 +2245,6 @@ fn resolve_column_type_from_tokens(
         Ok(Some(#(_, column))) -> Some(column.scalar_type)
         _ -> None
       }
-    [lexer.Star] -> None
     _ -> None
   }
 }
@@ -2550,7 +2538,6 @@ fn parse_column_item(tokens: List(lexer.Token)) -> ExtractedColumn {
           ExtractedColumn(
             name: text,
             source_table: None,
-            expression: None,
             expression_tokens: None,
           )
         }
@@ -2583,7 +2570,6 @@ fn parse_regular_column(tokens: List(lexer.Token)) -> ExtractedColumn {
   case split_on_last_as(tokens) {
     Some(#(expr_tokens, alias_tokens)) -> {
       let alias_name = tokens_to_text(alias_tokens)
-      let expr_text = tokens_to_text(expr_tokens)
       let table = case expr_tokens {
         [lexer.Ident(t), lexer.Dot, lexer.Ident(_)] -> Some(string.lowercase(t))
         _ -> None
@@ -2591,7 +2577,6 @@ fn parse_regular_column(tokens: List(lexer.Token)) -> ExtractedColumn {
       ExtractedColumn(
         name: alias_name,
         source_table: table,
-        expression: Some(expr_text),
         expression_tokens: Some(expr_tokens),
       )
     }
@@ -2601,14 +2586,12 @@ fn parse_regular_column(tokens: List(lexer.Token)) -> ExtractedColumn {
           ExtractedColumn(
             name: col,
             source_table: Some(string.lowercase(table)),
-            expression: None,
             expression_tokens: None,
           )
         [lexer.Ident(name)] ->
           ExtractedColumn(
             name: name,
             source_table: None,
-            expression: None,
             expression_tokens: None,
           )
         // A bare keyword like `action` / `name` / `order` appearing in
@@ -2619,32 +2602,26 @@ fn parse_regular_column(tokens: List(lexer.Token)) -> ExtractedColumn {
           ExtractedColumn(
             name: name,
             source_table: None,
-            expression: None,
             expression_tokens: None,
           )
         [lexer.Ident(table), lexer.Dot, lexer.Keyword(col)] ->
           ExtractedColumn(
             name: col,
             source_table: Some(string.lowercase(table)),
-            expression: None,
             expression_tokens: None,
           )
         [lexer.Star] ->
           ExtractedColumn(
             name: "*",
             source_table: None,
-            expression: None,
             expression_tokens: None,
           )
-        _ -> {
-          let text = tokens_to_text(tokens)
+        _ ->
           ExtractedColumn(
-            name: text,
+            name: tokens_to_text(tokens),
             source_table: None,
-            expression: Some(text),
             expression_tokens: Some(tokens),
           )
-        }
       }
   }
 }

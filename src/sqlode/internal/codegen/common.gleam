@@ -162,17 +162,12 @@ pub fn result_scalar_types(
         model.ScalarResult(model.ResultColumn(scalar_type:, ..)) ->
           Ok(scalar_type)
         model.EmbeddedResult(model.EmbeddedColumn(columns:, ..)) ->
-          case
-            list.find_map(columns, fn(c) {
-              case c.scalar_type {
-                model.CustomType(..) -> Ok(c.scalar_type)
-                _ -> Error(Nil)
-              }
-            })
-          {
-            Ok(st) -> Ok(st)
-            Error(_) -> Error(Nil)
-          }
+          list.find_map(columns, fn(c) {
+            case c.scalar_type {
+              model.CustomType(..) -> Ok(c.scalar_type)
+              _ -> Error(Nil)
+            }
+          })
       }
     })
   })

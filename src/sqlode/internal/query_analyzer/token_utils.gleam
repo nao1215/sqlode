@@ -272,19 +272,15 @@ type InsertParts {
 
 /// Find INSERT INTO table (columns) VALUES (values) structure in tokens.
 fn find_insert_parts(tokens: List(lexer.Token)) -> Option(InsertParts) {
-  find_insert_loop(tokens)
-}
-
-fn find_insert_loop(tokens: List(lexer.Token)) -> Option(InsertParts) {
   case tokens {
     [] -> None
     [lexer.Keyword("insert"), ..rest] ->
       case strip_insert_or_action(rest) {
         [lexer.Keyword("into"), ..after_into] ->
           parse_insert_after_into(after_into)
-        _ -> find_insert_loop(rest)
+        _ -> find_insert_parts(rest)
       }
-    [_, ..rest] -> find_insert_loop(rest)
+    [_, ..rest] -> find_insert_parts(rest)
   }
 }
 

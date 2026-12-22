@@ -665,16 +665,13 @@ fn parse_statement_tokens(
 ) -> Result(StatementResult, ParseError) {
   case is_create_table_tokens(tokens) {
     True -> {
-      use maybe_table <- result.try(parse_create_table_tokens(
+      use #(table, new_enums) <- result.map(parse_create_table_tokens(
         path,
         tokens,
         enums,
         engine,
       ))
-      case maybe_table {
-        Some(#(table, new_enums)) -> Ok(CreateTableResult(table:, new_enums:))
-        None -> Ok(Ignored)
-      }
+      CreateTableResult(table:, new_enums:)
     }
     False ->
       case classify_unknown_statement(tokens, engine) {
@@ -819,8 +816,7 @@ fn classify_alter_table_from_tokens(
     [_, _, ..rest] -> rest
     _ -> []
   }
-  let #(after_modifiers, _) = skip_alter_modifiers(after_alter_table)
-  case after_modifiers {
+  case skip_alter_modifiers(after_alter_table) {
     [name_tok, ..rest] -> {
       let table_name = extract_ident(name_tok)
       classify_alter_action_tokens(table_name, rest)
@@ -829,14 +825,12 @@ fn classify_alter_table_from_tokens(
   }
 }
 
-fn skip_alter_modifiers(
-  tokens: List(lexer.Token),
-) -> #(List(lexer.Token), Bool) {
+fn skip_alter_modifiers(tokens: List(lexer.Token)) -> List(lexer.Token) {
   case tokens {
     [lexer.Keyword("if"), lexer.Keyword("exists"), ..rest] ->
       skip_alter_modifiers(rest)
     [lexer.Keyword("only"), ..rest] -> skip_alter_modifiers(rest)
-    _ -> #(tokens, False)
+    _ -> tokens
   }
 }
 
@@ -882,12 +876,6 @@ fn classify_alter_action_tokens(
     // MySQL: CHANGE [COLUMN] <old> <new> <type> [constraints...]
     ["change", "column", ..] -> classify_mysql_change(table_name, tokens)
     ["change", _, _, ..] -> classify_mysql_change(table_name, tokens)
-    ["add", "constraint", ..] -> SilentlyIgnored
-    ["add", "primary", ..] -> SilentlyIgnored
-    ["add", "unique", ..] -> SilentlyIgnored
-    ["add", "foreign", ..] -> SilentlyIgnored
-    ["add", "check", ..] -> SilentlyIgnored
-    ["add", "index", ..] -> SilentlyIgnored
     _ -> SilentlyIgnored
   }
 }
@@ -1158,10 +1146,6 @@ fn token_keyword_text(token: lexer.Token) -> String {
   }
 }
 
-/// Apply `update` to the column named `column_name` inside `table_name`,
-/// leaving all other columns and tables untouched. Used by every ALTER
-/// path that rewrites a single column in place so the per-action code
-/// does not repeat the table/column-walking boilerplate.
 /// Apply `update` to the table named `table_name` (case-insensitive).
 fn rewrite_table(
   tables: List(model.Table),
@@ -1260,7 +1244,6 @@ fn find_column_in_tables(
     list.find(table.columns, fn(col) {
       string.lowercase(col.name) == string.lowercase(column_name)
     })
-    |> result.map_error(fn(_) { Nil })
   })
   |> option.from_result
 }
@@ -1270,7 +1253,7 @@ fn parse_create_table_tokens(
   tokens: List(lexer.Token),
   enums: List(model.EnumDef),
   engine: model.Engine,
-) -> Result(Option(#(model.Table, List(model.EnumDef))), ParseError) {
+) -> Result(#(model.Table, List(model.EnumDef)), ParseError) {
   // Find the table name: last Ident/QuotedIdent before the first LParen
   let #(header, body) = split_at_lparen(tokens, [])
 
@@ -1301,7 +1284,7 @@ fn parse_create_table_tokens(
         enums,
         engine,
       ))
-      Ok(Some(#(model.Table(name: table_name, columns:), new_enums)))
+      Ok(#(model.Table(name: table_name, columns:), new_enums))
     }
   }
 }
