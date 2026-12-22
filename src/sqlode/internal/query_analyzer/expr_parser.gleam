@@ -1472,7 +1472,12 @@ fn parse_atom(
       #(query_ir.ScalarSubquery(core: core), after)
     }
     [lexer.Keyword("array"), lexer.Operator("["), ..rest] -> {
-      let #(inside, after) = collect_brackets(rest)
+      let #(inside, after) =
+        token_utils.collect_group(
+          rest,
+          lexer.Operator("["),
+          lexer.Operator("]"),
+        )
       #(query_ir.ArrayLit(elements: parse_expr_list(inside, engine)), after)
     }
     [lexer.LParen, lexer.Keyword("select"), ..] -> {
@@ -1722,35 +1727,6 @@ fn collect_case_branches(
 // ============================================================
 // Token helpers
 // ============================================================
-
-fn collect_brackets(
-  tokens: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  collect_bracket_loop(tokens, 1, [])
-}
-
-fn collect_bracket_loop(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  case depth <= 0 {
-    True -> #(list.reverse(acc), tokens)
-    False ->
-      case tokens {
-        [] -> #(list.reverse(acc), [])
-        [lexer.Operator("["), ..rest] ->
-          collect_bracket_loop(rest, depth + 1, [lexer.Operator("["), ..acc])
-        [lexer.Operator("]"), ..rest] ->
-          case depth == 1 {
-            True -> #(list.reverse(acc), rest)
-            False ->
-              collect_bracket_loop(rest, depth - 1, [lexer.Operator("]"), ..acc])
-          }
-        [t, ..rest] -> collect_bracket_loop(rest, depth, [t, ..acc])
-      }
-  }
-}
 
 fn read_qualified_name(
   tokens: List(lexer.Token),

@@ -192,28 +192,40 @@ pub fn extract_placeholders(tokens: List(lexer.Token)) -> List(String) {
 pub fn collect_paren_contents(
   tokens: List(lexer.Token),
 ) -> #(List(lexer.Token), List(lexer.Token)) {
-  collect_paren_loop(tokens, 1, [])
+  collect_group(tokens, lexer.LParen, lexer.RParen)
 }
 
-fn collect_paren_loop(
+/// Collect tokens up to the `closing` token that matches an `opening`
+/// token already read. Returns the tokens inside and those after it.
+pub fn collect_group(
   tokens: List(lexer.Token),
+  opening: lexer.Token,
+  closing: lexer.Token,
+) -> #(List(lexer.Token), List(lexer.Token)) {
+  collect_group_loop(tokens, opening, closing, 1, [])
+}
+
+fn collect_group_loop(
+  tokens: List(lexer.Token),
+  opening: lexer.Token,
+  closing: lexer.Token,
   depth: Int,
   acc: List(lexer.Token),
 ) -> #(List(lexer.Token), List(lexer.Token)) {
-  case depth <= 0 {
-    True -> #(list.reverse(acc), tokens)
-    False ->
-      case tokens {
-        [] -> #(list.reverse(acc), [])
-        [lexer.LParen, ..rest] ->
-          collect_paren_loop(rest, depth + 1, [lexer.LParen, ..acc])
-        [lexer.RParen, ..rest] ->
-          case depth == 1 {
-            True -> #(list.reverse(acc), rest)
-            False -> collect_paren_loop(rest, depth - 1, [lexer.RParen, ..acc])
-          }
-        [token, ..rest] -> collect_paren_loop(rest, depth, [token, ..acc])
+  case tokens {
+    [] -> #(list.reverse(acc), [])
+    [token, ..rest] if token == closing && depth == 1 -> #(
+      list.reverse(acc),
+      rest,
+    )
+    [token, ..rest] -> {
+      let depth = case token == opening, token == closing {
+        True, _ -> depth + 1
+        False, True -> depth - 1
+        False, False -> depth
       }
+      collect_group_loop(rest, opening, closing, depth, [token, ..acc])
+    }
   }
 }
 
