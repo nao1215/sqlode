@@ -275,7 +275,11 @@ fn parse_select_core(
             _ -> #(Some(parse_expr(l_toks, engine)), None, after)
           }
         }
-        _ -> #(Some(parse_expr(l_toks, engine)), None, after)
+        model.PostgreSQL | model.SQLite -> #(
+          Some(parse_expr(l_toks, engine)),
+          None,
+          after,
+        )
       }
     }
     _ -> #(None, None, rest_after_order)
@@ -482,7 +486,10 @@ fn parse_primary_from(
       let stmt = parse_stmt(inner, engine)
       let core = case stmt {
         query_ir.SelectStmt(core: c, ..) -> c
-        _ -> empty_core()
+        query_ir.InsertStmt(..)
+        | query_ir.UpdateStmt(..)
+        | query_ir.DeleteStmt(..)
+        | query_ir.UnstructuredStmt(..) -> empty_core()
       }
       parse_subquery_alias(core, after_rp, False)
     }
@@ -744,7 +751,7 @@ fn parse_insert_target(
   // (which scans for RETURNING or yields []).
   let #(on_duplicate, after_on_dup) = case engine {
     model.MySQL -> parse_on_duplicate_key_update(after_source, engine)
-    _ -> #([], after_source)
+    model.PostgreSQL | model.SQLite -> #([], after_source)
   }
   let returning = parse_returning(after_on_dup, engine)
   query_ir.InsertStmt(
@@ -816,7 +823,13 @@ fn parse_insert_source(
           query_ir.InsertSelect(core: c),
           [],
         )
-        _ -> #(query_ir.InsertValues(rows: []), tokens)
+        query_ir.InsertStmt(..)
+        | query_ir.UpdateStmt(..)
+        | query_ir.DeleteStmt(..)
+        | query_ir.UnstructuredStmt(..) -> #(
+          query_ir.InsertValues(rows: []),
+          tokens,
+        )
       }
     }
     _ -> #(query_ir.InsertValues(rows: []), tokens)
@@ -1522,7 +1535,10 @@ fn parse_atom(
           query_ir.ScalarSubquery(core: c),
           after,
         )
-        _ -> #(
+        query_ir.InsertStmt(..)
+        | query_ir.UpdateStmt(..)
+        | query_ir.DeleteStmt(..)
+        | query_ir.UnstructuredStmt(..) -> #(
           query_ir.RawExpr(
             reason: "non-SELECT subquery in expression",
             tokens: tokens,

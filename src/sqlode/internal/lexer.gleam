@@ -134,7 +134,7 @@ fn do_tokenize(
               do_tokenize(remaining, engine, acc)
             }
             // PostgreSQL JSON path operators: #>> (text), #> (json)
-            _ ->
+            model.PostgreSQL | model.SQLite ->
               case rest {
                 [">", ">", ..after] ->
                   do_tokenize(after, engine, [Operator("#>>"), ..acc])
@@ -177,7 +177,7 @@ fn do_tokenize(
                   do_tokenize(remaining, engine, [token, ..acc])
                 }
               }
-            _ -> {
+            model.MySQL | model.SQLite -> {
               // SQLite $name placeholder
               let #(token, remaining) = read_placeholder_or_ident(["$", ..rest])
               do_tokenize(remaining, engine, [token, ..acc])
@@ -195,7 +195,7 @@ fn do_tokenize(
                 ..acc
               ])
             }
-            _ -> {
+            model.PostgreSQL | model.SQLite -> {
               let #(content, remaining) =
                 read_quoted(rest, "\"", QuoteDoubling, [])
               do_tokenize(remaining, engine, [QuotedIdent(content), ..acc])
@@ -216,7 +216,7 @@ fn do_tokenize(
                 read_quoted(rest, "]", QuoteDoubling, [])
               do_tokenize(remaining, engine, [QuotedIdent(content), ..acc])
             }
-            _ -> {
+            model.PostgreSQL | model.MySQL -> {
               let #(op, remaining) = read_operator([g, ..rest])
               do_tokenize(remaining, engine, [Operator(op), ..acc])
             }

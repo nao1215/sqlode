@@ -127,7 +127,7 @@ pub fn validate_array_engine_support(
 ) -> Result(Nil, ValidationError) {
   case engine {
     model.PostgreSQL -> Ok(Nil)
-    _ -> {
+    model.MySQL | model.SQLite -> {
       let engine_name = model.engine_to_string(engine)
       let has_array_param = fn(q: model.AnalyzedQuery) {
         list.any(q.params, fn(p) {

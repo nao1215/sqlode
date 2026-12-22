@@ -841,7 +841,9 @@ fn ir_from_item_to_values_table(
           ))
         }
       }
-    _ -> Error(Nil)
+    query_ir.FromTable(..)
+    | query_ir.FromSubquery(..)
+    | query_ir.FromJoin(..) -> Error(Nil)
   }
 }
 
@@ -881,7 +883,8 @@ pub fn extract_derived_tables_from_stmt(
 fn is_from_subquery(from_item: query_ir.FromItemEx) -> Bool {
   case from_item {
     query_ir.FromSubquery(..) -> True
-    _ -> False
+    query_ir.FromTable(..) | query_ir.FromValues(..) | query_ir.FromJoin(..) ->
+      False
   }
 }
 
@@ -923,7 +926,9 @@ fn flatten_from_item(from: query_ir.FromItemEx) -> List(query_ir.FromItemEx) {
   case from {
     query_ir.FromJoin(left:, right:, ..) ->
       list.append(flatten_from_item(left), flatten_from_item(right))
-    _ -> [from]
+    query_ir.FromTable(..)
+    | query_ir.FromSubquery(..)
+    | query_ir.FromValues(..) -> [from]
   }
 }
 
@@ -1671,32 +1676,14 @@ fn find_pattern_loop(
     [] -> found
     [lexer.LParen, ..rest] -> find_pattern_loop(rest, depth + 1, found)
     [lexer.RParen, ..rest] -> find_pattern_loop(rest, depth - 1, found)
-    [token, ..rest] if depth == 0 -> {
-      case classify_top_level_token(token) {
-        PatBool -> PatBool
-        PatJson ->
-          find_pattern_loop(rest, depth, case found {
-            PatNone -> PatJson
-            _ -> found
-          })
-        PatJsonText ->
-          find_pattern_loop(rest, depth, case found {
-            PatNone -> PatJsonText
-            _ -> found
-          })
-        PatConcat ->
-          find_pattern_loop(rest, depth, case found {
-            PatNone -> PatConcat
-            _ -> found
-          })
-        PatArithmetic ->
-          find_pattern_loop(rest, depth, case found {
-            PatNone -> PatArithmetic
-            _ -> found
-          })
-        PatNone -> find_pattern_loop(rest, depth, found)
+    // The first pattern wins, except that a boolean operator binds more
+    // loosely than the rest and makes the whole expression a boolean.
+    [token, ..rest] if depth == 0 ->
+      case classify_top_level_token(token), found {
+        PatBool, _ -> PatBool
+        pattern, PatNone -> find_pattern_loop(rest, depth, pattern)
+        _, _ -> find_pattern_loop(rest, depth, found)
       }
-    }
     [_, ..rest] -> find_pattern_loop(rest, depth, found)
   }
 }
@@ -1881,7 +1868,7 @@ fn collect_case_loop(
     [first, ..rest] -> {
       let in_branch = case mode {
         Scanning -> False
-        _ -> True
+        InThen | InElse -> True
       }
       let at_top = paren_depth == 0 && case_depth == 0
       case first {

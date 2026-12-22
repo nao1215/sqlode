@@ -32,7 +32,10 @@ pub fn infer_insert_params_from_ir(
         [],
       )
       |> list.reverse
-    _ -> []
+    query_ir.SelectStatement(..)
+    | query_ir.UpdateStatement(..)
+    | query_ir.DeleteStatement(..)
+    | query_ir.UnstructuredStatement(..) -> []
   }
 }
 

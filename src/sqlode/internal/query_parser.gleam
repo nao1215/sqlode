@@ -597,7 +597,7 @@ fn validate_sqlite_numbered_placeholders(
         }
       }
     }
-    _ -> Ok(Nil)
+    model.PostgreSQL | model.MySQL -> Ok(Nil)
   }
 }
 
@@ -632,7 +632,7 @@ fn validate_upsert_tails(
     [lexer.Keyword("on"), lexer.Keyword("conflict"), ..rest] ->
       case engine {
         model.MySQL -> Error("ON CONFLICT")
-        _ -> validate_upsert_tails(engine, rest)
+        model.PostgreSQL | model.SQLite -> validate_upsert_tails(engine, rest)
       }
     [_, ..rest] -> validate_upsert_tails(engine, rest)
   }
@@ -654,7 +654,8 @@ fn expand_at_name_tokens(
 ) -> #(List(lexer.Token), List(model.Macro), Int) {
   case engine {
     model.MySQL -> #(tokens, [], start_idx)
-    _ -> expand_at_loop(engine, tokens, start_idx, dict.new(), [], [])
+    model.PostgreSQL | model.SQLite ->
+      expand_at_loop(engine, tokens, start_idx, dict.new(), [], [])
   }
 }
 
@@ -688,7 +689,7 @@ fn expand_at_loop(
               let placeholder = runtime.param_marker(idx)
               let new_seen = case engine {
                 model.SQLite -> dict.insert(seen, name, idx)
-                _ -> seen
+                model.PostgreSQL | model.MySQL -> seen
               }
               expand_at_loop(
                 engine,
