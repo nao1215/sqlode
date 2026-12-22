@@ -7,6 +7,7 @@ import gleam/string
 import sqlode/internal/lexer
 import sqlode/internal/model
 import sqlode/internal/naming
+import sqlode/internal/query_analyzer/token_utils
 import sqlode/internal/query_ir
 import sqlode/runtime
 
@@ -374,17 +375,9 @@ fn count_parameters_from_tokens(
   engine: model.Engine,
   tokens: List(lexer.Token),
 ) -> Int {
-  let placeholders =
-    tokens
-    |> list.filter_map(fn(token) {
-      case token {
-        lexer.Placeholder(p) -> Ok(p)
-        _ -> Error(Nil)
-      }
-    })
-
   let #(markers, raw) =
-    list.partition(placeholders, fn(p) { is_marker_placeholder(p) })
+    token_utils.extract_placeholders(tokens)
+    |> list.partition(is_marker_placeholder)
 
   // Marker placeholders count as distinct indices. The same marker may
   // appear multiple times (e.g. SQLite's `@name` reused in two positions)
@@ -517,9 +510,7 @@ fn format_indices(indices: List(Int)) -> String {
 
 fn upsert_hint(engine: model.Engine) -> String {
   case engine {
-    model.PostgreSQL ->
-      "use `ON CONFLICT ... DO UPDATE` or `ON CONFLICT ... DO NOTHING`"
-    model.SQLite ->
+    model.PostgreSQL | model.SQLite ->
       "use `ON CONFLICT ... DO UPDATE` or `ON CONFLICT ... DO NOTHING`"
     model.MySQL -> "use `ON DUPLICATE KEY UPDATE`"
   }
@@ -778,7 +769,8 @@ fn expand_macro_loop(
           )
         Ok(kind) -> {
           // Collect tokens inside parens to extract the argument name
-          let #(arg_tokens, remaining) = collect_macro_arg_tokens(rest, 1, [])
+          let #(arg_tokens, remaining) =
+            token_utils.collect_paren_contents(rest)
           let name = extract_arg_name(arg_tokens)
           let placeholder = case kind {
             "slice" -> runtime.slice_marker(idx)
@@ -839,45 +831,21 @@ fn macro_kind(module_name: String, kind: String) -> Result(String, Nil) {
   }
 }
 
-/// Collect tokens inside macro parens until the matching RParen.
-fn collect_macro_arg_tokens(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  case depth <= 0 {
-    True -> #(list.reverse(acc), tokens)
-    False ->
-      case tokens {
-        [] -> #(list.reverse(acc), [])
-        [lexer.LParen, ..rest] ->
-          collect_macro_arg_tokens(rest, depth + 1, [lexer.LParen, ..acc])
-        [lexer.RParen, ..rest] ->
-          case depth == 1 {
-            True -> #(list.reverse(acc), rest)
-            False ->
-              collect_macro_arg_tokens(rest, depth - 1, [lexer.RParen, ..acc])
-          }
-        [token, ..rest] -> collect_macro_arg_tokens(rest, depth, [token, ..acc])
-      }
-  }
-}
-
 /// Extract the argument name from macro arg tokens.
 /// Handles: Ident(name), StringLit(name), QuotedIdent(name).
 fn extract_arg_name(tokens: List(lexer.Token)) -> String {
   case tokens {
-    [lexer.Ident(name)] -> name
-    [lexer.StringLit(value: name, ..)] -> name
-    [lexer.QuotedIdent(name)] -> name
+    [lexer.Ident(name)]
+    | [lexer.StringLit(value: name, ..)]
+    | [lexer.QuotedIdent(name)] -> name
     _ ->
       // Fallback: render tokens to text
       tokens
       |> list.filter_map(fn(t) {
         case t {
-          lexer.Ident(n) -> Ok(n)
-          lexer.StringLit(value: n, ..) -> Ok(n)
-          lexer.QuotedIdent(n) -> Ok(n)
+          lexer.Ident(n)
+          | lexer.StringLit(value: n, ..)
+          | lexer.QuotedIdent(n) -> Ok(n)
           _ -> Error(Nil)
         }
       })

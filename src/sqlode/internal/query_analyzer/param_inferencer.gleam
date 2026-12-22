@@ -5,7 +5,6 @@ import gleam/result
 import gleam/string
 import sqlode/internal/lexer
 import sqlode/internal/model
-import sqlode/internal/naming
 import sqlode/internal/query_analyzer/context.{
   type AnalysisError, AmbiguousColumnName,
 }
@@ -110,52 +109,67 @@ pub fn infer_equality_params(
   stmt: query_ir.Stmt,
   catalog: model.Catalog,
 ) -> Result(List(#(Int, model.Column)), AnalysisError) {
-  // Only FROM/JOIN tables of the outermost statement are in scope for
-  // top-level predicates. Dropping the WITH prefix keeps CTE-internal
-  // tables (which each CTE resolves against its own scope) from
-  // leaking into the ambiguity check for the outer WHERE.
+  // Prefer the IR-based walker. Token-based scanning remains the
+  // fallback for:
+  //
+  //   * `UnstructuredStmt(..)` — the IR parser hit a construct it
+  //     does not yet model; keep the existing token coverage.
+  //
+  //   * `InsertStmt(..)` — the IR does not carry the PostgreSQL /
+  //     SQLite `ON CONFLICT … DO UPDATE SET …` tail (only MySQL's
+  //     `ON DUPLICATE KEY UPDATE` is parsed, via
+  //     `on_duplicate_key_update`), so falling through to the IR
+  //     walker would silently drop SET-clause placeholders. Token
+  //     scanning covers the whole INSERT body and keeps upsert
+  //     inference working until the IR gains an `on_conflict` node.
+  //     Equality predicates inside INSERT … SELECT subqueries also
+  //     ride along, matching the pre-refactor behaviour.
+  //
+  // The IR walker itself descends into nested subqueries (EXISTS /
+  // scalar / IN) and transparently unwraps `Cast(Param)`, matching
+  // the source-order behaviour of
+  // `token_utils.find_equality_patterns`.
+  use main_tokens <- infer_from_matches(engine, query_name, tokens, catalog)
+  let matches = case stmt {
+    query_ir.UnstructuredStmt(..) | query_ir.InsertStmt(..) ->
+      token_utils.find_equality_patterns(main_tokens)
+    query_ir.SelectStmt(..)
+    | query_ir.UpdateStmt(..)
+    | query_ir.DeleteStmt(..) -> find_equality_matches_in_stmt(stmt)
+  }
+  list.map(matches, InMatch(match: _, binding: SameAsColumn))
+}
+
+/// Bind the placeholders of the matches that `find_matches` returns for
+/// the main statement to the columns they are matched with.
+///
+/// Only FROM/JOIN tables of the outermost statement are in scope for
+/// top-level predicates. Dropping the WITH prefix keeps CTE-internal
+/// tables (which each CTE resolves against its own scope) from
+/// leaking into the ambiguity check for the outer WHERE.
+fn infer_from_matches(
+  engine: model.Engine,
+  query_name: String,
+  tokens: List(lexer.Token),
+  catalog: model.Catalog,
+  find_matches: fn(List(lexer.Token)) -> List(InMatch),
+) -> Result(List(#(Int, model.Column)), AnalysisError) {
   let main_tokens = token_utils.strip_leading_with(tokens)
-  let all_tables = token_utils.extract_table_names(main_tokens)
-  case all_tables {
+  let scope = table_scope(main_tokens)
+  case scope.all {
     [] -> Ok([])
-    _ -> {
-      // Prefer the IR-based walker. Token-based scanning remains the
-      // fallback for:
-      //
-      //   * `UnstructuredStmt(..)` — the IR parser hit a construct it
-      //     does not yet model; keep the existing token coverage.
-      //
-      //   * `InsertStmt(..)` — the IR does not carry the PostgreSQL /
-      //     SQLite `ON CONFLICT … DO UPDATE SET …` tail (only MySQL's
-      //     `ON DUPLICATE KEY UPDATE` is parsed, via
-      //     `on_duplicate_key_update`), so falling through to the IR
-      //     walker would silently drop SET-clause placeholders. Token
-      //     scanning covers the whole INSERT body and keeps upsert
-      //     inference working until the IR gains an `on_conflict` node.
-      //     Equality predicates inside INSERT … SELECT subqueries also
-      //     ride along, matching the pre-refactor behaviour.
-      //
-      // The IR walker itself descends into nested subqueries (EXISTS /
-      // scalar / IN) and transparently unwraps `Cast(Param)`, matching
-      // the source-order behaviour of
-      // `token_utils.find_equality_patterns`.
-      let matches = case stmt {
-        query_ir.UnstructuredStmt(..) | query_ir.InsertStmt(..) ->
-          token_utils.find_equality_patterns(main_tokens)
-        stmt -> find_equality_matches_in_stmt(stmt)
-      }
+    [_, ..] ->
       scan_token_matches(
         engine,
         catalog,
         query_name,
-        table_scope(main_tokens),
-        list.map(matches, InMatch(match: _, binding: SameAsColumn)),
+        scope,
+        find_matches(main_tokens),
         1,
         dict.new(),
         [],
       )
       |> result.map(list.reverse)
-    }
   }
 }
 
@@ -225,7 +239,7 @@ fn equality_match(
           Some(
             list.flat_map([low, high], fn(bound) {
               case param_of(bound) {
-                Some(raw) -> [build_match(table, name, raw)]
+                Some(raw) -> [token_utils.column_match(table, name, raw)]
                 None -> walk_expr(bound, equality_match)
               }
             }),
@@ -240,12 +254,7 @@ fn assignment_match(
   assignment: query_ir.Assignment,
 ) -> Result(token_utils.EqualityMatch, Nil) {
   case param_of(assignment.value) {
-    Some(raw) ->
-      Ok(token_utils.EqualityMatch(
-        column_name: naming.normalize_identifier(assignment.column),
-        table_qualifier: None,
-        placeholder: raw,
-      ))
+    Some(raw) -> Ok(token_utils.column_match(None, assignment.column, raw))
     None -> Error(Nil)
   }
 }
@@ -453,10 +462,12 @@ fn comparison_match(
   right: query_ir.Expr,
 ) -> Option(token_utils.EqualityMatch) {
   case column_of(left), param_of(right) {
-    Some(#(table, name)), Some(raw) -> Some(build_match(table, name, raw))
+    Some(#(table, name)), Some(raw) ->
+      Some(token_utils.column_match(table, name, raw))
     _, _ ->
       case column_of(right), param_of(left) {
-        Some(#(table, name)), Some(raw) -> Some(build_match(table, name, raw))
+        Some(#(table, name)), Some(raw) ->
+          Some(token_utils.column_match(table, name, raw))
         _, _ -> None
       }
   }
@@ -467,7 +478,8 @@ fn like_match(
   pattern: query_ir.Expr,
 ) -> Option(token_utils.EqualityMatch) {
   case column_of(subject), param_of(pattern) {
-    Some(#(table, name)), Some(raw) -> Some(build_match(table, name, raw))
+    Some(#(table, name)), Some(raw) ->
+      Some(token_utils.column_match(table, name, raw))
     _, _ -> None
   }
 }
@@ -484,25 +496,6 @@ fn param_of(expr: query_ir.Expr) -> Option(String) {
     query_ir.Param(raw:, ..) -> Some(raw)
     query_ir.Cast(expr: inner, ..) -> param_of(inner)
     _ -> None
-  }
-}
-
-fn build_match(
-  table: Option(String),
-  name: String,
-  placeholder: String,
-) -> token_utils.EqualityMatch {
-  token_utils.EqualityMatch(
-    column_name: naming.normalize_identifier(name),
-    table_qualifier: normalize_table_qualifier(table),
-    placeholder: placeholder,
-  )
-}
-
-fn normalize_table_qualifier(table: Option(String)) -> Option(String) {
-  case table {
-    Some(t) -> Some(string.lowercase(t))
-    None -> None
   }
 }
 
@@ -624,7 +617,7 @@ fn in_list_matches(
     Some(#(table, name)) ->
       list.filter_map(values, fn(value) {
         case param_of(value) {
-          Some(raw) -> Ok(build_match(table, name, raw))
+          Some(raw) -> Ok(token_utils.column_match(table, name, raw))
           None -> Error(Nil)
         }
       })
@@ -648,11 +641,14 @@ fn quantified_match(
   let right = unwrap_single_tuple(right)
   case column_of(left), param_of(right) {
     Some(#(table, name)), Some(raw) ->
-      Some(InMatch(build_match(table, name, raw), ArrayOfColumn))
+      Some(InMatch(token_utils.column_match(table, name, raw), ArrayOfColumn))
     _, _ ->
       case param_of(left), column_of(right) {
         Some(raw), Some(#(table, name)) ->
-          Some(InMatch(build_match(table, name, raw), ElementOfColumn))
+          Some(InMatch(
+            token_utils.column_match(table, name, raw),
+            ElementOfColumn,
+          ))
         _, _ -> None
       }
   }
@@ -739,85 +735,60 @@ fn scan_token_matches(
       let #(maybe_index, next_occurrence, updated_seen) =
         placeholder.resolve_index(engine, match.placeholder, occurrence, seen)
 
-      case maybe_index {
-        None ->
-          scan_token_matches(
-            engine,
-            catalog,
-            query_name,
-            scope,
-            rest,
-            next_occurrence,
-            updated_seen,
-            acc,
-          )
-        Some(index) -> {
-          let lookup = case match.table_qualifier {
-            Some(table) ->
-              Ok(
-                context.find_column(catalog, table, match.column_name)
-                |> option.map(fn(col) { #(table, col) }),
-              )
-            None -> lookup_unqualified(catalog, scope, match.column_name)
-          }
-          case lookup {
-            Error(matching_tables) ->
-              Error(AmbiguousColumnName(
-                query_name: query_name,
-                column_name: match.column_name,
-                matching_tables: matching_tables,
-              ))
-            Ok(Some(#(_table, column))) ->
-              // A placeholder bound by `col <op> ?`
-              // (equality, comparison, LIKE/ILIKE) or by `col IN (?)`
-              // can never meaningfully be `NULL` on the wire.
-              //
-              //   * `WHERE col = ?` against `None` would emit
-              //     `WHERE col = NULL`, which never matches by SQL
-              //     `=` semantics — wrapping the parameter in
-              //     `Option(_)` invites callers to pass `None` and
-              //     silently get an always-empty result set.
-              //   * `UPDATE … SET col = ?` is the user supplying the
-              //     new value; clearing to NULL is expressed in SQL
-              //     as a literal `SET col = NULL`, not as a parameter.
-              //
-              // Force `nullable: False` regardless of the column's
-              // schema-level nullability so the generated parameter
-              // record drops the noisy `Some(...)` wrappers at every
-              // call site for these positions. INSERT VALUES sites
-              // (where `None` legitimately writes NULL) keep the
-              // column's nullability because they go through
-              // `infer_insert_params_from_ir`, not this scanner.
-              scan_token_matches(
-                engine,
-                catalog,
-                query_name,
-                scope,
-                rest,
-                next_occurrence,
-                updated_seen,
-                case bind_to_column(binding, match.placeholder, column) {
-                  Some(column) -> [
-                    #(index, model.Column(..column, nullable: False)),
-                    ..acc
-                  ]
-                  None -> acc
-                },
-              )
-            Ok(None) ->
-              scan_token_matches(
-                engine,
-                catalog,
-                query_name,
-                scope,
-                rest,
-                next_occurrence,
-                updated_seen,
-                acc,
-              )
-          }
-        }
+      use column <- result.try(case maybe_index, match.table_qualifier {
+        None, _ -> Ok(None)
+        Some(_), Some(table) ->
+          Ok(context.find_column(catalog, table, match.column_name))
+        Some(_), None ->
+          lookup_unqualified(catalog, scope, match.column_name)
+          |> result.map(option.map(_, fn(found) { found.1 }))
+          |> result.map_error(fn(matching_tables) {
+            AmbiguousColumnName(
+              query_name:,
+              column_name: match.column_name,
+              matching_tables:,
+            )
+          })
+      })
+      // A placeholder bound by `col <op> ?`
+      // (equality, comparison, LIKE/ILIKE) or by `col IN (?)`
+      // can never meaningfully be `NULL` on the wire.
+      //
+      //   * `WHERE col = ?` against `None` would emit
+      //     `WHERE col = NULL`, which never matches by SQL
+      //     `=` semantics — wrapping the parameter in
+      //     `Option(_)` invites callers to pass `None` and
+      //     silently get an always-empty result set.
+      //   * `UPDATE … SET col = ?` is the user supplying the
+      //     new value; clearing to NULL is expressed in SQL
+      //     as a literal `SET col = NULL`, not as a parameter.
+      //
+      // Force `nullable: False` regardless of the column's
+      // schema-level nullability so the generated parameter
+      // record drops the noisy `Some(...)` wrappers at every
+      // call site for these positions. INSERT VALUES sites
+      // (where `None` legitimately writes NULL) keep the
+      // column's nullability because they go through
+      // `infer_insert_params_from_ir`, not this scanner.
+      let bound =
+        option.then(column, bind_to_column(binding, match.placeholder, _))
+      let acc = case maybe_index, bound {
+        Some(index), Some(column) -> [
+          #(index, model.Column(..column, nullable: False)),
+          ..acc
+        ]
+        _, _ -> acc
       }
+      scan_token_matches(
+        engine,
+        catalog,
+        query_name,
+        scope,
+        rest,
+        next_occurrence,
+        updated_seen,
+        acc,
+      )
     }
   }
 }
@@ -829,51 +800,34 @@ pub fn infer_in_params(
   stmt: query_ir.Stmt,
   catalog: model.Catalog,
 ) -> Result(List(#(Int, model.Column)), AnalysisError) {
-  let main_tokens = token_utils.strip_leading_with(tokens)
-  let all_tables = token_utils.extract_table_names(main_tokens)
-  case all_tables {
-    [] -> Ok([])
-    _ -> {
-      // Prefer the IR-based walker, mirroring `infer_equality_params`.
-      // Token-based scanning remains the fallback for:
-      //
-      //   * `UnstructuredStmt(..)` — the IR parser hit a construct it
-      //     does not yet model; keep the existing token coverage.
-      //
-      //   * `InsertStmt(..)` — the IR does not carry the full upsert
-      //     tail (see `infer_equality_params` for context), so we keep
-      //     token scanning to cover IN / quantified predicates that
-      //     live inside INSERT … SELECT subqueries or similar bodies.
-      //
-      // The IR walker itself descends into nested subqueries and
-      // transparently unwraps `Cast(Param)` on the placeholder side so
-      // `col IN ($1::int)` and `col = ANY($1::int[])` still resolve.
-      let matches = case stmt {
-        query_ir.UnstructuredStmt(..) | query_ir.InsertStmt(..) ->
-          list.append(
-            token_utils.find_in_patterns(main_tokens)
-              |> list.map(InMatch(match: _, binding: SameAsColumn)),
-            token_utils.find_quantified_patterns(main_tokens)
-              |> list.map(InMatch(match: _, binding: ArrayOfColumn)),
-          )
-          |> list.append(
-            token_utils.find_arithmetic_patterns(main_tokens)
-            |> list.map(InMatch(match: _, binding: NumericOperand)),
-          )
-        stmt -> find_in_quantified_matches_in_stmt(stmt)
-      }
-      scan_token_matches(
-        engine,
-        catalog,
-        query_name,
-        table_scope(main_tokens),
-        matches,
-        1,
-        dict.new(),
-        [],
-      )
-      |> result.map(list.reverse)
-    }
+  // Prefer the IR-based walker, mirroring `infer_equality_params`.
+  // Token-based scanning remains the fallback for:
+  //
+  //   * `UnstructuredStmt(..)` — the IR parser hit a construct it
+  //     does not yet model; keep the existing token coverage.
+  //
+  //   * `InsertStmt(..)` — the IR does not carry the full upsert
+  //     tail (see `infer_equality_params` for context), so we keep
+  //     token scanning to cover IN / quantified predicates that
+  //     live inside INSERT … SELECT subqueries or similar bodies.
+  //
+  // The IR walker itself descends into nested subqueries and
+  // transparently unwraps `Cast(Param)` on the placeholder side so
+  // `col IN ($1::int)` and `col = ANY($1::int[])` still resolve.
+  use main_tokens <- infer_from_matches(engine, query_name, tokens, catalog)
+  case stmt {
+    query_ir.UnstructuredStmt(..) | query_ir.InsertStmt(..) ->
+      list.flatten([
+        token_utils.find_in_patterns(main_tokens)
+          |> list.map(InMatch(match: _, binding: SameAsColumn)),
+        token_utils.find_quantified_patterns(main_tokens)
+          |> list.map(InMatch(match: _, binding: ArrayOfColumn)),
+        token_utils.find_arithmetic_patterns(main_tokens)
+          |> list.map(InMatch(match: _, binding: NumericOperand)),
+      ])
+    query_ir.SelectStmt(..)
+    | query_ir.UpdateStmt(..)
+    | query_ir.DeleteStmt(..) -> find_in_quantified_matches_in_stmt(stmt)
   }
 }
 
@@ -923,7 +877,7 @@ fn scan_cast_hints(
 ) -> List(#(Int, String)) {
   case tokens {
     [] -> list.reverse(acc)
-    // CAST(placeholder AS ident)
+    // CAST(placeholder AS type)
     [
       lexer.Keyword("cast"),
       lexer.LParen,
@@ -932,25 +886,21 @@ fn scan_cast_hints(
       lexer.Ident(t),
       lexer.RParen,
       ..rest
-    ] -> {
+    ]
+    | [
+        lexer.Keyword("cast"),
+        lexer.LParen,
+        lexer.Placeholder(raw),
+        lexer.Keyword("as"),
+        lexer.Keyword(t),
+        lexer.RParen,
+        ..rest
+      ] -> {
       let index = placeholder.index_of(engine, raw, occurrence)
       scan_cast_hints(rest, engine, occurrence + 1, [
         #(index, string.lowercase(t)),
         ..acc
       ])
-    }
-    // CAST(placeholder AS keyword)
-    [
-      lexer.Keyword("cast"),
-      lexer.LParen,
-      lexer.Placeholder(raw),
-      lexer.Keyword("as"),
-      lexer.Keyword(t),
-      lexer.RParen,
-      ..rest
-    ] -> {
-      let index = placeholder.index_of(engine, raw, occurrence)
-      scan_cast_hints(rest, engine, occurrence + 1, [#(index, t), ..acc])
     }
     // Any other placeholder — count the occurrence but don't record a hint.
     [lexer.Placeholder(_), ..rest] ->

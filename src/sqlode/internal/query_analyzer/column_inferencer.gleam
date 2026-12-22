@@ -206,8 +206,8 @@ fn ir_select_items_to_extracted(
 /// Strip trailing AS <alias> from expression tokens.
 fn strip_trailing_alias(tokens: List(lexer.Token)) -> List(lexer.Token) {
   case list.reverse(tokens) {
-    [lexer.Ident(_), lexer.Keyword("as"), ..rest] -> list.reverse(rest)
-    [lexer.QuotedIdent(_), lexer.Keyword("as"), ..rest] -> list.reverse(rest)
+    [lexer.Ident(_), lexer.Keyword("as"), ..rest]
+    | [lexer.QuotedIdent(_), lexer.Keyword("as"), ..rest] -> list.reverse(rest)
     _ -> tokens
   }
 }
@@ -215,17 +215,16 @@ fn strip_trailing_alias(tokens: List(lexer.Token)) -> List(lexer.Token) {
 /// Derive a column name from expression tokens (last ident, or table.col pattern).
 fn derive_column_name_from_tokens(tokens: List(lexer.Token)) -> String {
   case tokens {
-    [lexer.Ident(name)] -> name
-    [lexer.QuotedIdent(name)] -> name
-    [lexer.Ident(_table), lexer.Dot, lexer.Ident(col)] -> col
-    [lexer.Ident(_table), lexer.Dot, lexer.QuotedIdent(col)] -> col
+    [lexer.Ident(name)]
+    | [lexer.QuotedIdent(name)]
+    | [lexer.Ident(_), lexer.Dot, lexer.Ident(name)]
+    | [lexer.Ident(_), lexer.Dot, lexer.QuotedIdent(name)] -> name
     _ ->
       // Fall back to last Ident in the expression
       tokens
       |> list.filter_map(fn(tok) {
         case tok {
-          lexer.Ident(n) -> Ok(n)
-          lexer.QuotedIdent(n) -> Ok(n)
+          lexer.Ident(n) | lexer.QuotedIdent(n) -> Ok(n)
           _ -> Error(Nil)
         }
       })
@@ -241,9 +240,8 @@ fn derive_source_table_from_tokens(
   // Table names and aliases are compared in lowercase, as
   // `nullable_tables` holds them.
   case tokens {
-    [lexer.Ident(table), lexer.Dot, lexer.Ident(_col)] ->
-      Some(string.lowercase(table))
-    [lexer.Ident(table), lexer.Dot, lexer.QuotedIdent(_col)] ->
+    [lexer.Ident(table), lexer.Dot, lexer.Ident(_col)]
+    | [lexer.Ident(table), lexer.Dot, lexer.QuotedIdent(_col)] ->
       Some(string.lowercase(table))
     _ -> None
   }
@@ -313,7 +311,10 @@ fn infer_columns_from_tokens_scoped(
         query_name,
         main_tokens,
       ))
-      let main_tokens2 = strip_compound(main_tokens)
+      let main_tokens2 =
+        token_utils.collect_until_keyword(main_tokens, [
+          "union", "intersect", "except",
+        ]).0
       let table_names = token_utils.extract_top_level_table_names(main_tokens2)
       let nullable_tables = extract_nullable_tables(main_tokens2, table_names)
 
@@ -395,20 +396,13 @@ fn detect_dml_target(tokens: List(lexer.Token)) -> Option(String) {
   case stripped {
     [lexer.Keyword("insert"), ..rest] ->
       case token_utils.strip_insert_or_action(rest) {
-        [lexer.Keyword("into"), ..after_into] -> {
-          let #(name, _) = token_utils.read_table_name(after_into)
-          name
-        }
+        [lexer.Keyword("into"), ..after_into] ->
+          token_utils.read_table_name(after_into).0
         _ -> None
       }
-    [lexer.Keyword("update"), ..rest] -> {
-      let #(name, _) = token_utils.read_table_name(rest)
-      name
-    }
-    [lexer.Keyword("delete"), lexer.Keyword("from"), ..rest] -> {
-      let #(name, _) = token_utils.read_table_name(rest)
-      name
-    }
+    [lexer.Keyword("update"), ..rest] -> token_utils.read_table_name(rest).0
+    [lexer.Keyword("delete"), lexer.Keyword("from"), ..rest] ->
+      token_utils.read_table_name(rest).0
     _ -> None
   }
 }
@@ -448,7 +442,8 @@ fn effective_tables(
 /// resulting virtual tables. Each `name AS (body)` (or
 /// `name(c1, c2) AS (body)`) becomes a Table whose columns come from
 /// running infer_columns_from_tokens on the body. RECURSIVE CTEs use
-/// the anchor (first) branch via the existing strip_compound, so
+/// the anchor (first) branch, since only the first SELECT of a compound
+/// query is read, so
 /// recursive self-references are not analysed.
 pub fn extract_cte_tables(
   query_name: String,
@@ -456,9 +451,8 @@ pub fn extract_cte_tables(
   catalog: model.Catalog,
 ) -> Result(List(model.Table), AnalysisError) {
   case tokens {
-    [lexer.Keyword("with"), lexer.Keyword("recursive"), ..rest] ->
-      parse_cte_defs(query_name, rest, catalog, [])
-    [lexer.Keyword("with"), ..rest] ->
+    [lexer.Keyword("with"), lexer.Keyword("recursive"), ..rest]
+    | [lexer.Keyword("with"), ..rest] ->
       parse_cte_defs(query_name, rest, catalog, [])
     _ -> Ok([])
   }
@@ -478,8 +472,7 @@ fn parse_cte_defs(
         [lexer.LParen, ..after_lp] -> {
           let #(col_tokens, after_cols) =
             token_utils.collect_paren_contents(after_lp)
-          let names = parse_cte_column_list(col_tokens)
-          #(names, after_cols)
+          #(token_utils.parse_ident_list(col_tokens), after_cols)
         }
         _ -> #([], rest_after_name)
       }
@@ -488,16 +481,13 @@ fn parse_cte_defs(
           let #(body, after_body) =
             token_utils.collect_paren_contents(after_as_lp)
           let augmented = context.with_virtual_tables(catalog, acc)
-          use cols <- result.try(infer_columns_from_tokens(
+          use table <- result.try(subquery_table(
             query_name,
+            string.lowercase(name),
+            explicit_names,
             body,
             augmented,
           ))
-          let body_columns = list.filter_map(cols, scalar_result_column)
-          let columns =
-            apply_explicit_column_names(body_columns, explicit_names)
-          let table =
-            model.Table(name: string.lowercase(name), columns: columns)
           let new_acc = [table, ..acc]
           case after_body {
             [lexer.Comma, ..more] ->
@@ -512,31 +502,22 @@ fn parse_cte_defs(
   }
 }
 
-/// Parse the explicit column list from `WITH name(c1, c2, ...) AS (...)`.
-/// Non-ident items are skipped; empty list means no rename.
-fn parse_cte_column_list(tokens: List(lexer.Token)) -> List(String) {
-  token_utils.split_on_commas(tokens)
-  |> list.filter_map(fn(group) {
-    case group {
-      [lexer.Ident(n)] -> Ok(string.lowercase(n))
-      [lexer.QuotedIdent(n)] -> Ok(string.lowercase(n))
-      _ -> Error(Nil)
-    }
-  })
+/// The virtual table for a CTE or derived table called `name`: the
+/// columns of its body, renamed by the explicit column list if any.
+fn subquery_table(
+  query_name: String,
+  name: String,
+  explicit_names: List(String),
+  body: List(lexer.Token),
+  catalog: model.Catalog,
+) -> Result(model.Table, AnalysisError) {
+  use items <- result.map(infer_columns_from_tokens(query_name, body, catalog))
+  let columns = list.filter_map(items, scalar_result_column)
+  model.Table(name:, columns: rename_columns(columns, explicit_names))
 }
 
 /// Rename columns using the explicit column list, in order. Extra body
 /// columns keep their original names; extra explicit names are ignored.
-fn apply_explicit_column_names(
-  columns: List(model.Column),
-  names: List(String),
-) -> List(model.Column) {
-  case names {
-    [] -> columns
-    _ -> rename_columns(columns, names)
-  }
-}
-
 fn rename_columns(
   columns: List(model.Column),
   names: List(String),
@@ -545,11 +526,7 @@ fn rename_columns(
     [], _ -> []
     cols, [] -> cols
     [col, ..rest_cols], [name, ..rest_names] -> [
-      model.Column(
-        name: name,
-        scalar_type: col.scalar_type,
-        nullable: col.nullable,
-      ),
+      model.Column(..col, name:),
       ..rename_columns(rest_cols, rest_names)
     ]
   }
@@ -572,8 +549,11 @@ fn find_values_tables(
     [lexer.LParen, lexer.Keyword("values"), ..rest] -> {
       let #(values_body, after_rp) =
         token_utils.collect_paren_contents([lexer.Keyword("values"), ..rest])
-      case parse_values_alias(after_rp) {
-        Some(#(alias, col_names, remaining)) ->
+      case token_utils.read_alias_with_columns(after_rp) {
+        // VALUES columns have no names of their own, so an alias without
+        // a column list names nothing.
+        #(None, _, _) | #(_, [], _) -> find_values_tables(after_rp, acc)
+        #(Some(alias), col_names, remaining) ->
           case infer_values_first_row_types(values_body) {
             Ok(types) -> {
               let columns = build_values_columns(col_names, types)
@@ -582,38 +562,9 @@ fn find_values_tables(
             }
             Error(_) -> find_values_tables(remaining, acc)
           }
-        None -> find_values_tables(after_rp, acc)
       }
     }
     [_, ..rest] -> find_values_tables(rest, acc)
-  }
-}
-
-fn parse_values_alias(
-  tokens: List(lexer.Token),
-) -> Option(#(String, List(String), List(lexer.Token))) {
-  let after_as = case tokens {
-    [lexer.Keyword("as"), ..rest] -> rest
-    _ -> tokens
-  }
-  case after_as {
-    [lexer.Ident(alias), lexer.LParen, ..rest_after_lp] -> {
-      let #(col_tokens, after_cols) =
-        token_utils.collect_paren_contents(rest_after_lp)
-      case parse_cte_column_list(col_tokens) {
-        [] -> None
-        names -> Some(#(string.lowercase(alias), names, after_cols))
-      }
-    }
-    [lexer.QuotedIdent(alias), lexer.LParen, ..rest_after_lp] -> {
-      let #(col_tokens, after_cols) =
-        token_utils.collect_paren_contents(rest_after_lp)
-      case parse_cte_column_list(col_tokens) {
-        [] -> None
-        names -> Some(#(string.lowercase(alias), names, after_cols))
-      }
-    }
-    _ -> None
   }
 }
 
@@ -636,9 +587,8 @@ fn infer_literal_type_with_nullability(
 ) -> Result(#(model.ScalarType, Bool), Nil) {
   case tokens {
     [lexer.NumberLit(n)] -> Ok(#(type_inference.number_type(n), False))
-    [lexer.Operator("-"), lexer.NumberLit(n)] ->
-      Ok(#(type_inference.number_type(n), False))
-    [lexer.Operator("+"), lexer.NumberLit(n)] ->
+    [lexer.Operator("-"), lexer.NumberLit(n)]
+    | [lexer.Operator("+"), lexer.NumberLit(n)] ->
       Ok(#(type_inference.number_type(n), False))
     [lexer.StringLit(..)] -> Ok(#(model.StringType, False))
     [lexer.Keyword("true")] | [lexer.Keyword("false")] ->
@@ -653,8 +603,7 @@ fn build_values_columns(
   types: List(#(model.ScalarType, Bool)),
 ) -> List(model.Column) {
   case names, types {
-    [], _ -> []
-    _, [] -> []
+    [], _ | _, [] -> []
     [name, ..rest_names], [#(st, nullable), ..rest_types] -> [
       model.Column(name: name, scalar_type: st, nullable: nullable),
       ..build_values_columns(rest_names, rest_types)
@@ -691,32 +640,33 @@ fn scan_aliases_loop(
       let #(alias_pair, remaining) = read_table_with_alias(rest)
       let next_acc = case alias_pair {
         Some(#(table_name, alias_name)) ->
-          case alias_name != table_name {
-            True ->
-              case list.find(catalog.tables, fn(t) { t.name == table_name }) {
-                Ok(found) ->
-                  case list.any(acc, fn(t) { t.name == alias_name }) {
-                    True -> acc
-                    False ->
-                      case
-                        list.any(catalog.tables, fn(t) { t.name == alias_name })
-                      {
-                        True -> acc
-                        False -> [
-                          model.Table(name: alias_name, columns: found.columns),
-                          ..acc
-                        ]
-                      }
-                  }
-                Error(_) -> acc
-              }
-            False -> acc
-          }
+          register_alias(acc, catalog, table_name, alias_name)
         None -> acc
       }
       scan_aliases_loop(remaining, catalog, next_acc)
     }
     [_, ..rest] -> scan_aliases_loop(rest, catalog, acc)
+  }
+}
+
+/// Add `alias_name` as a table with the columns of `table_name`. An
+/// unknown table adds nothing, and neither does an alias that is already
+/// registered or names a table of the catalog.
+fn register_alias(
+  acc: List(model.Table),
+  catalog: model.Catalog,
+  table_name: String,
+  alias_name: String,
+) -> List(model.Table) {
+  let taken =
+    list.append(acc, catalog.tables)
+    |> list.any(fn(table) { table.name == alias_name })
+  case taken, list.find(catalog.tables, fn(t) { t.name == table_name }) {
+    False, Ok(found) -> [
+      model.Table(name: alias_name, columns: found.columns),
+      ..acc
+    ]
+    _, _ -> acc
   }
 }
 
@@ -731,22 +681,16 @@ fn read_table_with_alias(
       lexer.Keyword("as"),
       lexer.Ident(alias),
       ..rest
-    ] -> #(Some(#(string.lowercase(name), string.lowercase(alias))), rest)
+    ]
+    | [lexer.Ident(name), lexer.Keyword("as"), lexer.Ident(alias), ..rest]
+    | [lexer.QuotedIdent(name), lexer.Keyword("as"), lexer.Ident(alias), ..rest]
+    | [lexer.Ident(name), lexer.Ident(alias), ..rest] -> #(
+      Some(#(string.lowercase(name), string.lowercase(alias))),
+      rest,
+    )
     [lexer.Ident(_), lexer.Dot, lexer.Ident(name), lexer.Ident(alias), ..rest]
       if alias != "on" && alias != "where" && alias != "using"
     -> #(Some(#(string.lowercase(name), string.lowercase(alias))), rest)
-    [lexer.Ident(name), lexer.Keyword("as"), lexer.Ident(alias), ..rest] -> #(
-      Some(#(string.lowercase(name), string.lowercase(alias))),
-      rest,
-    )
-    [lexer.QuotedIdent(name), lexer.Keyword("as"), lexer.Ident(alias), ..rest] -> #(
-      Some(#(string.lowercase(name), string.lowercase(alias))),
-      rest,
-    )
-    [lexer.Ident(name), lexer.Ident(alias), ..rest] -> #(
-      Some(#(string.lowercase(name), string.lowercase(alias))),
-      rest,
-    )
     [lexer.Ident(name), ..rest] -> #(
       Some(#(string.lowercase(name), string.lowercase(name))),
       rest,
@@ -777,18 +721,10 @@ fn find_derived_tables(
 ) -> Result(List(model.Table), AnalysisError) {
   case tokens {
     [] -> Ok(list.reverse(acc))
-    [lexer.Keyword("from"), lexer.LParen, lexer.Keyword("select"), ..rest] ->
-      handle_derived(query_name, rest, catalog, acc)
-    [
-      lexer.Keyword("join"),
-      lexer.Keyword("lateral"),
-      lexer.LParen,
-      lexer.Keyword("select"),
-      ..rest
-    ] -> handle_derived(query_name, rest, catalog, acc)
-    [lexer.Keyword("join"), lexer.LParen, lexer.Keyword("select"), ..rest] ->
-      handle_derived(query_name, rest, catalog, acc)
-    [lexer.Keyword("lateral"), lexer.LParen, lexer.Keyword("select"), ..rest] ->
+    // `JOIN LATERAL (SELECT ...)` is found at its LATERAL.
+    [lexer.Keyword("from"), lexer.LParen, lexer.Keyword("select"), ..rest]
+    | [lexer.Keyword("join"), lexer.LParen, lexer.Keyword("select"), ..rest]
+    | [lexer.Keyword("lateral"), lexer.LParen, lexer.Keyword("select"), ..rest] ->
       handle_derived(query_name, rest, catalog, acc)
     [_, ..rest] -> find_derived_tables(query_name, rest, catalog, acc)
   }
@@ -805,50 +741,18 @@ fn handle_derived(
       lexer.Keyword("select"),
       ..tokens_after_select_kw
     ])
-  case parse_derived_alias(after_rp) {
-    Some(#(alias, explicit_names, remaining)) -> {
-      use cols <- result.try(infer_columns_from_tokens(
+  case token_utils.read_alias_with_columns(after_rp) {
+    #(Some(alias), explicit_names, remaining) -> {
+      use table <- result.try(subquery_table(
         query_name,
+        alias,
+        explicit_names,
         body,
         catalog,
       ))
-      let body_columns = list.filter_map(cols, scalar_result_column)
-      let columns = apply_explicit_column_names(body_columns, explicit_names)
-      let table = model.Table(name: alias, columns: columns)
       find_derived_tables(query_name, remaining, catalog, [table, ..acc])
     }
-    None -> find_derived_tables(query_name, after_rp, catalog, acc)
-  }
-}
-
-/// Parse `AS alias(c1, c2, ...)` after a derived-table subquery. The
-/// column list is optional: `AS alias` alone is valid (column names
-/// then come from the body). Returns the alias, any explicit names,
-/// and the tokens following both.
-fn parse_derived_alias(
-  tokens: List(lexer.Token),
-) -> Option(#(String, List(String), List(lexer.Token))) {
-  let after_as = case tokens {
-    [lexer.Keyword("as"), ..rest] -> rest
-    _ -> tokens
-  }
-  case after_as {
-    [lexer.Ident(alias), lexer.LParen, ..rest_after_lp] -> {
-      let #(col_tokens, after_cols) =
-        token_utils.collect_paren_contents(rest_after_lp)
-      let names = parse_cte_column_list(col_tokens)
-      Some(#(string.lowercase(alias), names, after_cols))
-    }
-    [lexer.QuotedIdent(alias), lexer.LParen, ..rest_after_lp] -> {
-      let #(col_tokens, after_cols) =
-        token_utils.collect_paren_contents(rest_after_lp)
-      let names = parse_cte_column_list(col_tokens)
-      Some(#(string.lowercase(alias), names, after_cols))
-    }
-    [lexer.Ident(alias), ..rest] -> Some(#(string.lowercase(alias), [], rest))
-    [lexer.QuotedIdent(alias), ..rest] ->
-      Some(#(string.lowercase(alias), [], rest))
-    _ -> None
+    #(None, _, _) -> find_derived_tables(query_name, after_rp, catalog, acc)
   }
 }
 
@@ -946,9 +850,8 @@ fn ir_literal_expr_to_type(
 ) -> Result(#(model.ScalarType, Bool), Nil) {
   case expr {
     query_ir.NumberLit(value: n) -> Ok(#(type_inference.number_type(n), False))
-    query_ir.Unary(op: "-", arg: query_ir.NumberLit(value: n)) ->
-      Ok(#(type_inference.number_type(n), False))
-    query_ir.Unary(op: "+", arg: query_ir.NumberLit(value: n)) ->
+    query_ir.Unary(op: "-", arg: query_ir.NumberLit(value: n))
+    | query_ir.Unary(op: "+", arg: query_ir.NumberLit(value: n)) ->
       Ok(#(type_inference.number_type(n), False))
     query_ir.StringLit(_) -> Ok(#(model.StringType, False))
     query_ir.BoolLit(_) -> Ok(#(model.BoolType, False))
@@ -986,43 +889,15 @@ fn is_from_subquery(from_item: query_ir.FromItemEx) -> Bool {
 /// statement's FROM clauses (including nested `FromJoin` trees
 /// and UPDATE/DELETE target/alias) to register every `FROM table
 /// AS alias` as a virtual table pointing at the underlying
-/// table's columns. Same skip guards as the token-based path:
-/// aliases identical to the base name are skipped, aliases that
-/// shadow an existing catalog entry are skipped, and duplicate
-/// alias registrations collapse to the first occurrence.
+/// table's columns, with the same rules as the token-based path (see
+/// `register_alias`).
 pub fn extract_table_aliases_from_stmt(
   stmt: query_ir.Stmt,
   catalog: model.Catalog,
 ) -> List(model.Table) {
-  let aliased_pairs = collect_aliased_tables(stmt)
-  let acc_init: List(model.Table) = []
-  list.fold(aliased_pairs, acc_init, fn(acc, pair) {
-    let #(table_name, alias_name) = pair
-    case alias_name == table_name {
-      True -> acc
-      False ->
-        case
-          list.find(catalog.tables, fn(t: model.Table) { t.name == table_name })
-        {
-          Ok(found) ->
-            case list.any(acc, fn(t: model.Table) { t.name == alias_name }) {
-              True -> acc
-              False ->
-                case
-                  list.any(catalog.tables, fn(t: model.Table) {
-                    t.name == alias_name
-                  })
-                {
-                  True -> acc
-                  False -> [
-                    model.Table(name: alias_name, columns: found.columns),
-                    ..acc
-                  ]
-                }
-            }
-          Error(_) -> acc
-        }
-    }
+  collect_aliased_tables(stmt)
+  |> list.fold([], fn(acc, pair) {
+    register_alias(acc, catalog, pair.0, pair.1)
   })
   |> list.reverse
 }
@@ -1062,40 +937,30 @@ fn collect_aliased_tables(stmt: query_ir.Stmt) -> List(#(String, String)) {
   let from_aliases =
     list.filter_map(collect_from_items(stmt), fn(item) {
       case item {
-        query_ir.FromTable(name:, alias: Some(a)) -> {
-          let table_name = string.lowercase(name)
-          let alias_name = string.lowercase(a)
-          case table_name, alias_name {
-            "", _ -> Error(Nil)
-            _, "" -> Error(Nil)
-            _, _ -> Ok(#(table_name, alias_name))
-          }
-        }
-        _ -> Error(Nil)
+        query_ir.FromTable(name:, alias: Some(alias)) -> alias_pair(name, alias)
+        query_ir.FromTable(alias: None, ..)
+        | query_ir.FromSubquery(..)
+        | query_ir.FromValues(..)
+        | query_ir.FromJoin(..) -> Error(Nil)
       }
     })
   let dml_target = case stmt {
-    query_ir.UpdateStmt(table:, alias: Some(a), ..) -> {
-      let table_name = string.lowercase(table)
-      let alias_name = string.lowercase(a)
-      case table_name, alias_name {
-        "", _ -> []
-        _, "" -> []
-        _, _ -> [#(table_name, alias_name)]
-      }
-    }
-    query_ir.DeleteStmt(table:, alias: Some(a), ..) -> {
-      let table_name = string.lowercase(table)
-      let alias_name = string.lowercase(a)
-      case table_name, alias_name {
-        "", _ -> []
-        _, "" -> []
-        _, _ -> [#(table_name, alias_name)]
-      }
-    }
-    _ -> []
+    query_ir.UpdateStmt(table:, alias: Some(alias), ..)
+    | query_ir.DeleteStmt(table:, alias: Some(alias), ..) ->
+      alias_pair(table, alias)
+    _ -> Error(Nil)
   }
-  list.append(dml_target, from_aliases)
+  case dml_target {
+    Ok(pair) -> [pair, ..from_aliases]
+    Error(Nil) -> from_aliases
+  }
+}
+
+fn alias_pair(name: String, alias: String) -> Result(#(String, String), Nil) {
+  case string.lowercase(name), string.lowercase(alias) {
+    "", _ | _, "" -> Error(Nil)
+    table_name, alias_name -> Ok(#(table_name, alias_name))
+  }
 }
 
 /// Extract RETURNING columns from tokens using token-based analysis.
@@ -1119,13 +984,7 @@ fn find_returning_tokens(
   case tokens {
     [] -> None
     [lexer.Keyword("returning"), ..rest] -> {
-      let filtered =
-        list.filter(rest, fn(tok) {
-          case tok {
-            lexer.Semicolon -> False
-            _ -> True
-          }
-        })
+      let filtered = list.filter(rest, fn(token) { token != lexer.Semicolon })
       case filtered {
         [] -> None
         _ -> Some(filtered)
@@ -1433,17 +1292,9 @@ fn infer_expression_type_token_path(
         Some(type_name) ->
           case model.parse_sql_type(type_name) {
             Ok(scalar_type) -> Ok(#(scalar_type, True))
-            Error(_) ->
-              Error(UnsupportedExpression(
-                query_name:,
-                expression: tokens_to_text(tokens),
-              ))
+            Error(_) -> unsupported(query_name, tokens)
           }
-        None ->
-          Error(UnsupportedExpression(
-            query_name:,
-            expression: tokens_to_text(tokens),
-          ))
+        None -> unsupported(query_name, tokens)
       }
     }
 
@@ -1468,11 +1319,7 @@ fn infer_expression_type_token_path(
         )
       {
         Ok([model.ScalarResult(col), ..]) -> Ok(#(col.scalar_type, True))
-        _ ->
-          Error(UnsupportedExpression(
-            query_name:,
-            expression: tokens_to_text(tokens),
-          ))
+        _ -> unsupported(query_name, tokens)
       }
     }
 
@@ -1493,69 +1340,20 @@ fn infer_expression_type_token_path(
       case type_inference.classify_function(lowered) {
         type_inference.FnCount -> Ok(#(model.IntType, False))
         type_inference.FnAvg -> Ok(#(model.FloatType, True))
-        type_inference.FnAggregateInner -> {
-          let #(inner_tokens, _) = token_utils.collect_paren_contents(rest)
-          let first_arg = first_comma_group(inner_tokens)
-          case
-            resolve_column_type_from_tokens(first_arg, catalog, table_names)
-          {
-            Some(t) -> Ok(#(t, True))
-            None -> Ok(#(model.IntType, True))
-          }
-        }
+        type_inference.FnAggregateInner ->
+          Ok(#(
+            first_argument_column_type(rest, catalog, table_names)
+              |> option.unwrap(model.IntType),
+            True,
+          ))
         type_inference.FnWindowInt -> Ok(#(model.IntType, False))
         type_inference.FnWindowFloat -> Ok(#(model.FloatType, False))
-        type_inference.FnWindowFirstArg -> {
-          let #(inner_tokens, _) = token_utils.collect_paren_contents(rest)
-          let first_arg = first_comma_group(inner_tokens)
-          case
-            resolve_column_type_from_tokens(first_arg, catalog, table_names)
-          {
-            Some(t) -> Ok(#(t, True))
-            None ->
-              infer_expression_type_from_tokens(
-                first_arg,
-                catalog,
-                table_names,
-                query_name,
-              )
-              |> result.map(fn(pair) { #(pair.0, True) })
-          }
-        }
-        type_inference.FnCoalesce -> {
-          let #(inner_tokens, _) = token_utils.collect_paren_contents(rest)
-          let first_arg = first_comma_group(inner_tokens)
-          case
-            resolve_column_type_from_tokens(first_arg, catalog, table_names)
-          {
-            Some(t) -> Ok(#(t, False))
-            None ->
-              infer_expression_type_from_tokens(
-                first_arg,
-                catalog,
-                table_names,
-                query_name,
-              )
-              |> result.map(fn(pair) { #(pair.0, False) })
-          }
-        }
-        type_inference.FnGreatestLeast -> {
-          let #(inner_tokens, _) = token_utils.collect_paren_contents(rest)
-          let first_arg = first_comma_group(inner_tokens)
-          case
-            resolve_column_type_from_tokens(first_arg, catalog, table_names)
-          {
-            Some(t) -> Ok(#(t, True))
-            None ->
-              infer_expression_type_from_tokens(
-                first_arg,
-                catalog,
-                table_names,
-                query_name,
-              )
-              |> result.map(fn(pair) { #(pair.0, True) })
-          }
-        }
+        type_inference.FnWindowFirstArg
+        | type_inference.FnGreatestLeast
+        | type_inference.FnNullif ->
+          infer_first_argument(rest, catalog, table_names, query_name, True)
+        type_inference.FnCoalesce ->
+          infer_first_argument(rest, catalog, table_names, query_name, False)
         type_inference.FnString ->
           Ok(#(
             model.StringType,
@@ -1563,38 +1361,17 @@ fn infer_expression_type_token_path(
           ))
         type_inference.FnLength ->
           Ok(#(model.IntType, any_nullable_argument(rest, catalog, table_names)))
-        type_inference.FnMath -> {
-          let #(inner_tokens, _) = token_utils.collect_paren_contents(rest)
-          let first_arg = first_comma_group(inner_tokens)
-          case
-            resolve_column_type_from_tokens(first_arg, catalog, table_names)
-          {
-            Some(t) -> Ok(#(t, False))
-            None -> Ok(#(model.FloatType, False))
-          }
-        }
+        type_inference.FnMath ->
+          Ok(#(
+            first_argument_column_type(rest, catalog, table_names)
+              |> option.unwrap(model.FloatType),
+            False,
+          ))
         type_inference.FnDatetime ->
           Ok(#(
             type_inference.datetime_return_type(lowered),
             any_nullable_argument(rest, catalog, table_names),
           ))
-        type_inference.FnNullif -> {
-          let #(inner_tokens, _) = token_utils.collect_paren_contents(rest)
-          let first_arg = first_comma_group(inner_tokens)
-          case
-            resolve_column_type_from_tokens(first_arg, catalog, table_names)
-          {
-            Some(t) -> Ok(#(t, True))
-            None ->
-              infer_expression_type_from_tokens(
-                first_arg,
-                catalog,
-                table_names,
-                query_name,
-              )
-              |> result.map(fn(pair) { #(pair.0, True) })
-          }
-        }
         type_inference.FnUnknown ->
           // Unknown function call — fall through to scan-based inference
           infer_by_scanning(tokens, catalog, table_names, query_name)
@@ -1606,11 +1383,7 @@ fn infer_expression_type_token_path(
       let lowered = string.lowercase(fn_name)
       case is_datetime_identifier(lowered) {
         True -> Ok(#(type_inference.datetime_return_type(lowered), False))
-        False ->
-          Error(UnsupportedExpression(
-            query_name:,
-            expression: tokens_to_text(tokens),
-          ))
+        False -> unsupported(query_name, tokens)
       }
     }
 
@@ -1626,11 +1399,7 @@ fn infer_expression_type_token_path(
     [lexer.Keyword("true")] | [lexer.Keyword("false")] ->
       Ok(#(model.BoolType, False))
 
-    [lexer.Keyword("null")] ->
-      Error(UnsupportedExpression(
-        query_name:,
-        expression: tokens_to_text(tokens),
-      ))
+    [lexer.Keyword("null")] -> unsupported(query_name, tokens)
 
     // --- Scan-based inference for compound expressions ---
     _ -> infer_by_scanning(tokens, catalog, table_names, query_name)
@@ -1682,11 +1451,7 @@ fn infer_by_scanning(
     // the path/key may be absent.
     PatJson -> Ok(#(model.JsonType, True))
     PatJsonText -> Ok(#(model.StringType, True))
-    PatNone ->
-      Error(UnsupportedExpression(
-        query_name:,
-        expression: tokens_to_text(tokens),
-      ))
+    PatNone -> unsupported(query_name, tokens)
   }
 }
 
@@ -1707,16 +1472,8 @@ fn infer_arithmetic_from_tokens(
   )
   case unify_types_nullable(atom_types) {
     Ok(Some(result_type)) -> Ok(result_type)
-    Ok(None) ->
-      Error(UnsupportedExpression(
-        query_name:,
-        expression: tokens_to_text(tokens),
-      ))
-    Error(Nil) ->
-      Error(UnsupportedExpression(
-        query_name:,
-        expression: tokens_to_text(tokens),
-      ))
+    Ok(None) -> unsupported(query_name, tokens)
+    Error(Nil) -> unsupported(query_name, tokens)
   }
 }
 
@@ -1862,8 +1619,6 @@ fn merge_scalar_types(
   }
 }
 
-/// Like `resolve_column_type_from_tokens` but also returns the column's
-/// nullability so callers can propagate `NULL`-ness through expressions.
 /// Whether an argument of the call whose tokens start after `(` is a
 /// nullable column. Other arguments are not looked into.
 fn any_nullable_argument(
@@ -1881,6 +1636,8 @@ fn any_nullable_argument(
   })
 }
 
+/// Like `resolve_column_type_from_tokens` but also returns the column's
+/// nullability so callers can propagate `NULL`-ness through expressions.
 fn resolve_column_type_nullable_from_tokens(
   tokens: List(lexer.Token),
   catalog: model.Catalog,
@@ -1985,11 +1742,43 @@ fn classify_top_level_token(token: lexer.Token) -> TopLevelPattern {
 // Expression helpers
 // ============================================================
 
-/// Get the first comma-separated group of tokens (top-level only).
-fn first_comma_group(tokens: List(lexer.Token)) -> List(lexer.Token) {
-  case token_utils.split_on_commas(tokens) {
-    [first, ..] -> first
-    [] -> []
+/// The tokens of the first argument of the call whose tokens start
+/// after `(`.
+fn first_argument(after_paren: List(lexer.Token)) -> List(lexer.Token) {
+  let #(inner_tokens, _) = token_utils.collect_paren_contents(after_paren)
+  token_utils.split_on_commas(inner_tokens)
+  |> list.first
+  |> result.unwrap([])
+}
+
+/// The type of a call's first argument when it is a plain column.
+fn first_argument_column_type(
+  after_paren: List(lexer.Token),
+  catalog: model.Catalog,
+  table_names: List(String),
+) -> Option(model.ScalarType) {
+  resolve_column_type_from_tokens(
+    first_argument(after_paren),
+    catalog,
+    table_names,
+  )
+}
+
+/// The type of a call that returns what its first argument is, with the
+/// nullability the function gives it.
+fn infer_first_argument(
+  after_paren: List(lexer.Token),
+  catalog: model.Catalog,
+  table_names: List(String),
+  query_name: String,
+  nullable: Bool,
+) -> Result(#(model.ScalarType, Bool), AnalysisError) {
+  case first_argument_column_type(after_paren, catalog, table_names) {
+    Some(scalar_type) -> Ok(#(scalar_type, nullable))
+    None ->
+      first_argument(after_paren)
+      |> infer_expression_type_from_tokens(catalog, table_names, query_name)
+      |> result.map(fn(pair) { #(pair.0, nullable) })
   }
 }
 
@@ -2031,11 +1820,7 @@ fn infer_case_type_from_tokens(
 ) -> Result(#(model.ScalarType, Bool), AnalysisError) {
   let #(then_branches, else_branch) = collect_case_branches(tokens)
   case then_branches {
-    [] ->
-      Error(UnsupportedExpression(
-        query_name:,
-        expression: tokens_to_text(tokens),
-      ))
+    [] -> unsupported(query_name, tokens)
     _ -> {
       let branch_tokens = case else_branch {
         Some(e) -> list.append(then_branches, [e])
@@ -2054,16 +1839,8 @@ fn infer_case_type_from_tokens(
           }
           Ok(#(scalar_type, nullable))
         }
-        Ok(None) ->
-          Error(UnsupportedExpression(
-            query_name:,
-            expression: tokens_to_text(tokens),
-          ))
-        Error(Nil) ->
-          Error(UnsupportedExpression(
-            query_name:,
-            expression: tokens_to_text(tokens),
-          ))
+        Ok(None) -> unsupported(query_name, tokens)
+        Error(Nil) -> unsupported(query_name, tokens)
       }
     }
   }
@@ -2234,54 +2011,13 @@ fn resolve_column_type_from_tokens(
   catalog: model.Catalog,
   table_names: List(String),
 ) -> Option(model.ScalarType) {
-  case tokens {
-    [lexer.Ident(table), lexer.Dot, lexer.Ident(col)] ->
-      case context.find_column(catalog, table, col) {
-        Some(column) -> Some(column.scalar_type)
-        None -> None
-      }
-    [lexer.Ident(col)] ->
-      case context.find_column_in_tables(catalog, table_names, col) {
-        Ok(Some(#(_, column))) -> Some(column.scalar_type)
-        _ -> None
-      }
-    _ -> None
-  }
+  resolve_column_type_nullable_from_tokens(tokens, catalog, table_names)
+  |> option.map(fn(column) { column.0 })
 }
 
 // ============================================================
 // Token-based extraction
 // ============================================================
-
-/// Strip compound operators (UNION, INTERSECT, EXCEPT) at depth 0.
-fn strip_compound(tokens: List(lexer.Token)) -> List(lexer.Token) {
-  strip_compound_loop(tokens, 0, [])
-}
-
-fn strip_compound_loop(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> List(lexer.Token) {
-  case tokens {
-    [] -> list.reverse(acc)
-    [lexer.LParen, ..rest] ->
-      strip_compound_loop(rest, depth + 1, [lexer.LParen, ..acc])
-    [lexer.RParen, ..rest] ->
-      strip_compound_loop(rest, depth - 1, [lexer.RParen, ..acc])
-    [lexer.Keyword(kw), ..] if depth == 0 -> {
-      case kw == "union" || kw == "intersect" || kw == "except" {
-        True -> list.reverse(acc)
-        False ->
-          case tokens {
-            [token, ..rest] -> strip_compound_loop(rest, depth, [token, ..acc])
-            _ -> list.reverse(acc)
-          }
-      }
-    }
-    [token, ..rest] -> strip_compound_loop(rest, depth, [token, ..acc])
-  }
-}
 
 /// Validate that all compound query branches have the same column count.
 fn validate_compound_column_counts(
@@ -2406,15 +2142,8 @@ fn nullable_loop(
           lexer.Keyword("lateral"),
           lexer.LParen,
           ..after_lp
-        ] -> {
-          let remaining = token_utils.skip_parens(after_lp, 1)
-          case token_utils.read_subquery_alias(remaining) {
-            #(Some(n), after_alias) ->
-              nullable_loop(after_alias, [n, ..acc], primary_nullable)
-            #(None, after) -> nullable_loop(after, acc, primary_nullable)
-          }
-        }
-        [lexer.Keyword("join"), lexer.LParen, ..after_lp] -> {
+        ]
+        | [lexer.Keyword("join"), lexer.LParen, ..after_lp] -> {
           let remaining = token_utils.skip_parens(after_lp, 1)
           case token_utils.read_subquery_alias(remaining) {
             #(Some(n), after_alias) ->
@@ -2491,35 +2220,17 @@ fn extract_select_columns(tokens: List(lexer.Token)) -> List(ExtractedColumn) {
 fn find_select_to_from(tokens: List(lexer.Token)) -> Option(List(lexer.Token)) {
   case tokens {
     [] -> None
-    [lexer.Keyword("select"), ..rest] -> {
-      collect_until_from(token_utils.skip_select_quantifier(rest).1, 0, [])
-    }
+    [lexer.Keyword("select"), ..rest] ->
+      case
+        token_utils.collect_until_keyword(
+          token_utils.skip_select_quantifier(rest).1,
+          ["from"],
+        ).0
+      {
+        [] -> None
+        columns -> Some(columns)
+      }
     [_, ..rest] -> find_select_to_from(rest)
-  }
-}
-
-/// Collect tokens until top-level FROM (depth 0).
-fn collect_until_from(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> Option(List(lexer.Token)) {
-  case tokens {
-    [] ->
-      case acc {
-        [] -> None
-        _ -> Some(list.reverse(acc))
-      }
-    [lexer.Keyword("from"), ..] if depth == 0 ->
-      case acc {
-        [] -> None
-        _ -> Some(list.reverse(acc))
-      }
-    [lexer.LParen, ..rest] ->
-      collect_until_from(rest, depth + 1, [lexer.LParen, ..acc])
-    [lexer.RParen, ..rest] ->
-      collect_until_from(rest, depth - 1, [lexer.RParen, ..acc])
-    [token, ..rest] -> collect_until_from(rest, depth, [token, ..acc])
   }
 }
 
@@ -2582,31 +2293,16 @@ fn parse_regular_column(tokens: List(lexer.Token)) -> ExtractedColumn {
     }
     None ->
       case tokens {
-        [lexer.Ident(table), lexer.Dot, lexer.Ident(col)] ->
-          ExtractedColumn(
-            name: col,
-            source_table: Some(string.lowercase(table)),
-            expression_tokens: None,
-          )
-        [lexer.Ident(name)] ->
-          ExtractedColumn(
-            name: name,
-            source_table: None,
-            expression_tokens: None,
-          )
         // A bare keyword like `action` / `name` / `order` appearing in
         // a SELECT or RETURNING list is a non-reserved identifier used
         // as a column name. Treat it as a plain column ref so catalog
         // lookup can pick up the column from the DML target.
-        [lexer.Keyword(name)] ->
+        [lexer.Ident(name)] | [lexer.Keyword(name)] ->
+          ExtractedColumn(name:, source_table: None, expression_tokens: None)
+        [lexer.Ident(table), lexer.Dot, lexer.Ident(name)]
+        | [lexer.Ident(table), lexer.Dot, lexer.Keyword(name)] ->
           ExtractedColumn(
-            name: name,
-            source_table: None,
-            expression_tokens: None,
-          )
-        [lexer.Ident(table), lexer.Dot, lexer.Keyword(col)] ->
-          ExtractedColumn(
-            name: col,
+            name:,
             source_table: Some(string.lowercase(table)),
             expression_tokens: None,
           )
@@ -2651,6 +2347,13 @@ fn find_last_as_idx(
       find_last_as_idx(rest, depth, Some(idx), idx + 1)
     [_, ..rest] -> find_last_as_idx(rest, depth, last, idx + 1)
   }
+}
+
+fn unsupported(
+  query_name: String,
+  tokens: List(lexer.Token),
+) -> Result(a, AnalysisError) {
+  Error(UnsupportedExpression(query_name:, expression: tokens_to_text(tokens)))
 }
 
 fn tokens_to_text(tokens: List(lexer.Token)) -> String {

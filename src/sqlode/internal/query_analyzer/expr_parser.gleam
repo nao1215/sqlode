@@ -133,9 +133,8 @@ fn parse_single_cte(
   engine: model.Engine,
 ) -> Option(#(query_ir.CteDef, List(lexer.Token))) {
   case tokens {
-    [lexer.Ident(name), ..after_name] ->
-      parse_cte_after_name(name, after_name, engine)
-    [lexer.QuotedIdent(name), ..after_name] ->
+    [lexer.Ident(name), ..after_name]
+    | [lexer.QuotedIdent(name), ..after_name] ->
       parse_cte_after_name(name, after_name, engine)
     _ -> None
   }
@@ -149,7 +148,7 @@ fn parse_cte_after_name(
   let #(columns, after_cols) = case tokens {
     [lexer.LParen, ..after_lp] -> {
       let #(inside, after) = token_utils.collect_paren_contents(after_lp)
-      #(parse_ident_list(inside), after)
+      #(token_utils.parse_ident_list(inside), after)
     }
     _ -> #([], tokens)
   }
@@ -171,18 +170,6 @@ fn parse_cte_after_name(
   }
 }
 
-fn parse_ident_list(tokens: List(lexer.Token)) -> List(String) {
-  tokens
-  |> token_utils.split_on_commas()
-  |> list.filter_map(fn(group) {
-    case group {
-      [lexer.Ident(n)] -> Ok(string.lowercase(n))
-      [lexer.QuotedIdent(n)] -> Ok(string.lowercase(n))
-      _ -> Error(Nil)
-    }
-  })
-}
-
 // ============================================================
 // SELECT parsing
 // ============================================================
@@ -197,7 +184,7 @@ fn parse_select_core(
     _ -> #(False, tokens)
   }
   let #(select_tokens, rest_after_select) =
-    collect_until_keyword(after_distinct, [
+    token_utils.collect_until_keyword(after_distinct, [
       "from", "where", "group", "having", "order", "limit", "offset", "union",
       "intersect", "except", "window",
     ])
@@ -209,7 +196,7 @@ fn parse_select_core(
   let #(where_expr, rest_after_where) = case rest_after_from {
     [lexer.Keyword("where"), ..rest] -> {
       let #(where_toks, after) =
-        collect_until_keyword(rest, [
+        token_utils.collect_until_keyword(rest, [
           "group", "having", "order", "limit", "offset", "union", "intersect",
           "except", "window",
         ])
@@ -220,7 +207,7 @@ fn parse_select_core(
   let #(group_by, rest_after_group) = case rest_after_where {
     [lexer.Keyword("group"), lexer.Keyword("by"), ..rest] -> {
       let #(gb_toks, after) =
-        collect_until_keyword(rest, [
+        token_utils.collect_until_keyword(rest, [
           "having", "order", "limit", "offset", "union", "intersect", "except",
           "window",
         ])
@@ -231,7 +218,7 @@ fn parse_select_core(
   let #(having_expr, rest_after_having) = case rest_after_group {
     [lexer.Keyword("having"), ..rest] -> {
       let #(h_toks, after) =
-        collect_until_keyword(rest, [
+        token_utils.collect_until_keyword(rest, [
           "order", "limit", "offset", "union", "intersect", "except", "window",
         ])
       #(Some(parse_expr(h_toks, engine)), after)
@@ -241,7 +228,7 @@ fn parse_select_core(
   let rest_after_window = case rest_after_having {
     [lexer.Keyword("window"), ..rest] -> {
       let #(_, after) =
-        collect_until_keyword(rest, [
+        token_utils.collect_until_keyword(rest, [
           "order", "limit", "offset", "union", "intersect", "except",
         ])
       after
@@ -251,7 +238,7 @@ fn parse_select_core(
   let #(order_by, rest_after_order) = case rest_after_window {
     [lexer.Keyword("order"), lexer.Keyword("by"), ..rest] -> {
       let #(o_toks, after) =
-        collect_until_keyword(rest, [
+        token_utils.collect_until_keyword(rest, [
           "limit", "offset", "union", "intersect", "except",
         ])
       #(parse_order_keys(o_toks, engine), after)
@@ -267,7 +254,12 @@ fn parse_select_core(
   let #(limit, offset_from_limit, rest_after_limit) = case rest_after_order {
     [lexer.Keyword("limit"), ..rest] -> {
       let #(l_toks, after) =
-        collect_until_keyword(rest, ["offset", "union", "intersect", "except"])
+        token_utils.collect_until_keyword(rest, [
+          "offset",
+          "union",
+          "intersect",
+          "except",
+        ])
       case engine {
         model.MySQL -> {
           case token_utils.split_on_commas(l_toks) {
@@ -291,7 +283,7 @@ fn parse_select_core(
   let #(offset, rest_after_offset) = case rest_after_limit {
     [lexer.Keyword("offset"), ..rest] -> {
       let #(o_toks, after) =
-        collect_until_keyword(rest, ["union", "intersect", "except"])
+        token_utils.collect_until_keyword(rest, ["union", "intersect", "except"])
       #(Some(parse_expr(o_toks, engine)), after)
     }
     _ -> #(offset_from_limit, rest_after_limit)
@@ -394,10 +386,7 @@ fn parse_select_item(
   engine: model.Engine,
 ) -> query_ir.SelectItemEx {
   case tokens {
-    [lexer.Operator("*")] -> query_ir.StarEx(table_prefix: None)
     [lexer.Star] -> query_ir.StarEx(table_prefix: None)
-    [lexer.Ident(t), lexer.Dot, lexer.Operator("*")] ->
-      query_ir.StarEx(table_prefix: Some(string.lowercase(t)))
     [lexer.Ident(t), lexer.Dot, lexer.Star] ->
       query_ir.StarEx(table_prefix: Some(string.lowercase(t)))
     _ -> {
@@ -411,11 +400,8 @@ fn split_trailing_alias(
   tokens: List(lexer.Token),
 ) -> #(List(lexer.Token), Option(String)) {
   case list.reverse(tokens) {
-    [lexer.Ident(name), lexer.Keyword("as"), ..rest] -> #(
-      list.reverse(rest),
-      Some(naming.normalize_identifier(name)),
-    )
-    [lexer.QuotedIdent(name), lexer.Keyword("as"), ..rest] -> #(
+    [lexer.Ident(name), lexer.Keyword("as"), ..rest]
+    | [lexer.QuotedIdent(name), lexer.Keyword("as"), ..rest] -> #(
       list.reverse(rest),
       Some(naming.normalize_identifier(name)),
     )
@@ -456,7 +442,7 @@ fn parse_from_clause(
   engine: model.Engine,
 ) -> #(List(query_ir.FromItemEx), List(lexer.Token)) {
   let #(items_tokens, rest) =
-    collect_until_keyword(tokens, [
+    token_utils.collect_until_keyword(tokens, [
       "where", "group", "having", "order", "limit", "offset", "union",
       "intersect", "except", "window", "returning",
     ])
@@ -506,15 +492,9 @@ fn parse_primary_from(
       let #(core, _) = parse_select_core(inner, engine)
       parse_subquery_alias(core, after_rp, True)
     }
-    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), ..rest] -> {
-      let #(alias, rest2) = parse_optional_alias(rest)
-      #(query_ir.FromTable(name: string.lowercase(name), alias: alias), rest2)
-    }
-    [lexer.Ident(name), ..rest] -> {
-      let #(alias, rest2) = parse_optional_alias(rest)
-      #(query_ir.FromTable(name: string.lowercase(name), alias: alias), rest2)
-    }
-    [lexer.QuotedIdent(name), ..rest] -> {
+    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), ..rest]
+    | [lexer.Ident(name), ..rest]
+    | [lexer.QuotedIdent(name), ..rest] -> {
       let #(alias, rest2) = parse_optional_alias(rest)
       #(query_ir.FromTable(name: string.lowercase(name), alias: alias), rest2)
     }
@@ -528,7 +508,8 @@ fn parse_values_from_body(
   engine: model.Engine,
 ) -> #(query_ir.FromItemEx, List(lexer.Token)) {
   let rows = parse_values_rows(body, engine)
-  let #(alias_opt, col_aliases, rest) = parse_aliased_column_list(after)
+  let #(alias_opt, col_aliases, rest) =
+    token_utils.read_alias_with_columns(after)
   let alias = option.unwrap(alias_opt, "")
   #(
     query_ir.FromValues(rows: rows, alias: alias, column_aliases: col_aliases),
@@ -572,7 +553,8 @@ fn parse_subquery_alias(
   after: List(lexer.Token),
   lateral: Bool,
 ) -> #(query_ir.FromItemEx, List(lexer.Token)) {
-  let #(alias_opt, col_aliases, rest) = parse_aliased_column_list(after)
+  let #(alias_opt, col_aliases, rest) =
+    token_utils.read_alias_with_columns(after)
   let alias = option.unwrap(alias_opt, "")
   let item =
     query_ir.FromSubquery(core: core, alias: alias, column_aliases: col_aliases)
@@ -591,41 +573,12 @@ fn parse_subquery_alias(
   }
 }
 
-fn parse_aliased_column_list(
-  tokens: List(lexer.Token),
-) -> #(Option(String), List(String), List(lexer.Token)) {
-  let after_as = case tokens {
-    [lexer.Keyword("as"), ..rest] -> rest
-    _ -> tokens
-  }
-  case after_as {
-    [lexer.Ident(alias), lexer.LParen, ..after_lp] -> {
-      let #(cols, after) = token_utils.collect_paren_contents(after_lp)
-      #(Some(string.lowercase(alias)), parse_ident_list(cols), after)
-    }
-    [lexer.QuotedIdent(alias), lexer.LParen, ..after_lp] -> {
-      let #(cols, after) = token_utils.collect_paren_contents(after_lp)
-      #(Some(string.lowercase(alias)), parse_ident_list(cols), after)
-    }
-    [lexer.Ident(alias), ..rest] -> #(Some(string.lowercase(alias)), [], rest)
-    [lexer.QuotedIdent(alias), ..rest] -> #(
-      Some(string.lowercase(alias)),
-      [],
-      rest,
-    )
-    _ -> #(None, [], after_as)
-  }
-}
-
 fn parse_optional_alias(
   tokens: List(lexer.Token),
 ) -> #(Option(String), List(lexer.Token)) {
   case tokens {
-    [lexer.Keyword("as"), lexer.Ident(name), ..rest] -> #(
-      Some(string.lowercase(name)),
-      rest,
-    )
-    [lexer.Keyword("as"), lexer.QuotedIdent(name), ..rest] -> #(
+    [lexer.Keyword("as"), lexer.Ident(name), ..rest]
+    | [lexer.Keyword("as"), lexer.QuotedIdent(name), ..rest] -> #(
       Some(string.lowercase(name)),
       rest,
     )
@@ -736,7 +689,7 @@ fn parse_join_on(
   case tokens {
     [lexer.Keyword("on"), ..rest] -> {
       let #(on_toks, after) =
-        collect_until_keyword(rest, [
+        token_utils.collect_until_keyword(rest, [
           "join", "inner", "left", "right", "full", "cross", "natural", "where",
           "group", "having", "order", "limit", "offset", "union", "intersect",
           "except", "returning", "window",
@@ -745,7 +698,7 @@ fn parse_join_on(
     }
     [lexer.Keyword("using"), lexer.LParen, ..rest] -> {
       let #(cols, after) = token_utils.collect_paren_contents(rest)
-      #(query_ir.JoinUsing(columns: parse_ident_list(cols)), after)
+      #(query_ir.JoinUsing(columns: token_utils.parse_ident_list(cols)), after)
     }
     _ -> #(query_ir.JoinNoCondition, tokens)
   }
@@ -780,7 +733,7 @@ fn parse_insert_target(
   let #(columns, after_cols) = case after_name {
     [lexer.LParen, ..after_lp] -> {
       let #(inside, after) = token_utils.collect_paren_contents(after_lp)
-      #(parse_ident_list(inside), after)
+      #(token_utils.parse_ident_list(inside), after)
     }
     _ -> #([], after_name)
   }
@@ -824,7 +777,8 @@ fn parse_on_duplicate_key_update(
           // tail keywords shouldn't appear here (INSERT has no WHERE /
           // ORDER BY in MySQL's upsert form), but we stop at RETURNING
           // so the later parse_returning can still see it.
-          let #(assign_toks, after) = collect_until_keyword(rest, ["returning"])
+          let #(assign_toks, after) =
+            token_utils.collect_until_keyword(rest, ["returning"])
           #(parse_assignments(assign_toks, engine), after)
         }
         _ -> #([], tokens)
@@ -895,7 +849,11 @@ fn parse_update_body(
   case after_alias {
     [lexer.Keyword("set"), ..after_set] -> {
       let #(set_toks, after_set_block) =
-        collect_until_keyword(after_set, ["from", "where", "returning"])
+        token_utils.collect_until_keyword(after_set, [
+          "from",
+          "where",
+          "returning",
+        ])
       let assignments = parse_assignments(set_toks, engine)
       let #(from_list, after_from) = case after_set_block {
         [lexer.Keyword("from"), ..rest] -> parse_from_clause(rest, engine)
@@ -903,7 +861,8 @@ fn parse_update_body(
       }
       let #(where_expr, after_where) = case after_from {
         [lexer.Keyword("where"), ..rest] -> {
-          let #(where_toks, after) = collect_until_keyword(rest, ["returning"])
+          let #(where_toks, after) =
+            token_utils.collect_until_keyword(rest, ["returning"])
           #(Some(parse_expr(where_toks, engine)), after)
         }
         _ -> #(None, after_from)
@@ -941,12 +900,8 @@ fn parse_assignment(
   engine: model.Engine,
 ) -> Result(query_ir.Assignment, Nil) {
   case tokens {
-    [lexer.Ident(col), lexer.Operator("="), ..rest] ->
-      Ok(query_ir.Assignment(
-        column: string.lowercase(col),
-        value: parse_expr(rest, engine),
-      ))
-    [lexer.QuotedIdent(col), lexer.Operator("="), ..rest] ->
+    [lexer.Ident(col), lexer.Operator("="), ..rest]
+    | [lexer.QuotedIdent(col), lexer.Operator("="), ..rest] ->
       Ok(query_ir.Assignment(
         column: string.lowercase(col),
         value: parse_expr(rest, engine),
@@ -970,7 +925,8 @@ fn parse_delete_body(
       }
       let #(where_expr, after_where) = case after_using {
         [lexer.Keyword("where"), ..rest] -> {
-          let #(where_toks, after) = collect_until_keyword(rest, ["returning"])
+          let #(where_toks, after) =
+            token_utils.collect_until_keyword(rest, ["returning"])
           #(Some(parse_expr(where_toks, engine)), after)
         }
         _ -> #(None, after_using)
@@ -1004,14 +960,7 @@ fn parse_returning(
   // projection when it does appear.
   case skip_to_returning_or_end(tokens) {
     [lexer.Keyword("returning"), ..rest] -> {
-      let filtered =
-        list.filter(rest, fn(t) {
-          case t {
-            lexer.Semicolon -> False
-            _ -> True
-          }
-        })
-      parse_select_items(filtered, engine)
+      parse_select_items(trim_noise(rest), engine)
     }
     _ -> []
   }
@@ -1158,30 +1107,6 @@ fn parse_comparison_tail(
           }
         True, _ -> parse_binary_comparison(left, op, rest, engine)
       }
-    [lexer.Keyword("is"), lexer.Keyword("not"), lexer.Keyword("null"), ..rest] -> #(
-      query_ir.IsCheck(expr: left, predicate: query_ir.IsNull, negated: True),
-      rest,
-    )
-    [lexer.Keyword("is"), lexer.Keyword("null"), ..rest] -> #(
-      query_ir.IsCheck(expr: left, predicate: query_ir.IsNull, negated: False),
-      rest,
-    )
-    [lexer.Keyword("is"), lexer.Keyword("not"), lexer.Keyword("true"), ..rest] -> #(
-      query_ir.IsCheck(expr: left, predicate: query_ir.IsTrue, negated: True),
-      rest,
-    )
-    [lexer.Keyword("is"), lexer.Keyword("true"), ..rest] -> #(
-      query_ir.IsCheck(expr: left, predicate: query_ir.IsTrue, negated: False),
-      rest,
-    )
-    [lexer.Keyword("is"), lexer.Keyword("not"), lexer.Keyword("false"), ..rest] -> #(
-      query_ir.IsCheck(expr: left, predicate: query_ir.IsFalse, negated: True),
-      rest,
-    )
-    [lexer.Keyword("is"), lexer.Keyword("false"), ..rest] -> #(
-      query_ir.IsCheck(expr: left, predicate: query_ir.IsFalse, negated: False),
-      rest,
-    )
     [lexer.Keyword("not"), lexer.Keyword("in"), ..rest] ->
       parse_in_tail(left, rest, True, engine)
     [lexer.Keyword("in"), ..rest] -> parse_in_tail(left, rest, False, engine)
@@ -1205,8 +1130,9 @@ fn parse_comparison_tail(
   }
 }
 
-/// `IS [NOT] DISTINCT FROM x` and `IS [NOT] UNKNOWN`. `unknown` is not
-/// a keyword to the lexer, since it is also a common column name.
+/// `IS [NOT] NULL | TRUE | FALSE | UNKNOWN` and `IS [NOT] DISTINCT FROM
+/// x`. `rest` are the tokens after `IS [NOT]`. `unknown` is not a
+/// keyword to the lexer, since it is also a common column name.
 fn parse_is_tail(
   left: query_ir.Expr,
   tokens: List(lexer.Token),
@@ -1214,24 +1140,20 @@ fn parse_is_tail(
   negated: Bool,
   engine: model.Engine,
 ) -> #(query_ir.Expr, List(lexer.Token)) {
+  let check = fn(predicate, after) {
+    #(query_ir.IsCheck(expr: left, predicate:, negated:), after)
+  }
   case rest {
+    [lexer.Keyword("null"), ..after] -> check(query_ir.IsNull, after)
+    [lexer.Keyword("true"), ..after] -> check(query_ir.IsTrue, after)
+    [lexer.Keyword("false"), ..after] -> check(query_ir.IsFalse, after)
     [lexer.Keyword("distinct"), lexer.Keyword("from"), ..after] -> {
       let #(target, after) = parse_additive(after, engine)
-      #(
-        query_ir.IsCheck(
-          expr: left,
-          predicate: query_ir.IsDistinctFrom(target:),
-          negated:,
-        ),
-        after,
-      )
+      check(query_ir.IsDistinctFrom(target:), after)
     }
     _ ->
       case take_word(rest, "unknown") {
-        Ok(after) -> #(
-          query_ir.IsCheck(expr: left, predicate: query_ir.IsUnknown, negated:),
-          after,
-        )
+        Ok(after) -> check(query_ir.IsUnknown, after)
         Error(Nil) -> #(left, tokens)
       }
   }
@@ -1545,9 +1467,10 @@ fn parse_atom(
     [lexer.Keyword("case"), ..rest] -> parse_case(rest, engine)
     [lexer.Keyword("cast"), lexer.LParen, ..rest] -> {
       let #(inside, after) = token_utils.collect_paren_contents(rest)
-      let #(expr_tokens, as_rest) = split_on_as(inside)
+      let #(expr_tokens, as_rest) =
+        token_utils.collect_until_keyword(inside, ["as"])
       let target =
-        as_rest
+        list.drop(as_rest, 1)
         |> list.map(fn(t) {
           case t {
             lexer.Ident(n) -> n
@@ -1634,34 +1557,19 @@ fn parse_atom(
       query_ir.StarRef(table: Some(string.lowercase(table))),
       rest,
     )
-    [lexer.Ident(table), lexer.Dot, lexer.Operator("*"), ..rest] -> #(
-      query_ir.StarRef(table: Some(string.lowercase(table))),
-      rest,
-    )
-    [lexer.Ident(table), lexer.Dot, lexer.Ident(col), ..rest] -> #(
+    [lexer.Ident(table), lexer.Dot, lexer.Ident(col), ..rest]
+    | [lexer.Ident(table), lexer.Dot, lexer.QuotedIdent(col), ..rest] -> #(
       query_ir.ColumnRef(
         table: Some(string.lowercase(table)),
         name: string.lowercase(col),
       ),
       rest,
     )
-    [lexer.Ident(table), lexer.Dot, lexer.QuotedIdent(col), ..rest] -> #(
-      query_ir.ColumnRef(
-        table: Some(string.lowercase(table)),
-        name: string.lowercase(col),
-      ),
-      rest,
-    )
-    [lexer.Ident(name), ..rest] -> #(
-      query_ir.ColumnRef(table: None, name: string.lowercase(name)),
-      rest,
-    )
-    [lexer.QuotedIdent(name), ..rest] -> #(
+    [lexer.Ident(name), ..rest] | [lexer.QuotedIdent(name), ..rest] -> #(
       query_ir.ColumnRef(table: None, name: string.lowercase(name)),
       rest,
     )
     [lexer.Star, ..rest] -> #(query_ir.StarRef(table: None), rest)
-    [lexer.Operator("*"), ..rest] -> #(query_ir.StarRef(table: None), rest)
     _ -> #(query_ir.RawExpr(reason: "unrecognised atom", tokens: tokens), [])
   }
 }
@@ -1749,7 +1657,12 @@ fn parse_window_spec(
   let #(partition_by, rest2) = case rest {
     [lexer.Keyword("partition"), lexer.Keyword("by"), ..more] -> {
       let #(p_toks, after) =
-        collect_until_keyword(more, ["order", "range", "rows", "groups"])
+        token_utils.collect_until_keyword(more, [
+          "order",
+          "range",
+          "rows",
+          "groups",
+        ])
       #(parse_expr_list(p_toks, engine), after)
     }
     _ -> #([], rest)
@@ -1757,7 +1670,7 @@ fn parse_window_spec(
   let #(order_by, rest3) = case rest2 {
     [lexer.Keyword("order"), lexer.Keyword("by"), ..more] -> {
       let #(o_toks, after) =
-        collect_until_keyword(more, ["range", "rows", "groups"])
+        token_utils.collect_until_keyword(more, ["range", "rows", "groups"])
       #(parse_order_keys(o_toks, engine), after)
     }
     _ -> #([], rest2)
@@ -1781,7 +1694,7 @@ fn parse_case(
     [lexer.Keyword("when"), ..] -> #(None, tokens)
     _ -> {
       let #(scr_toks, after) =
-        collect_until_keyword(tokens, ["when", "else", "end"])
+        token_utils.collect_until_keyword(tokens, ["when", "else", "end"])
       case scr_toks {
         [] -> #(None, after)
         _ -> #(Some(parse_expr(scr_toks, engine)), after)
@@ -1799,13 +1712,14 @@ fn collect_case_branches(
 ) -> #(query_ir.Expr, List(lexer.Token)) {
   case tokens {
     [lexer.Keyword("when"), ..rest] -> {
-      let #(when_toks, after_when) = collect_until_keyword(rest, ["then"])
+      let #(when_toks, after_when) =
+        token_utils.collect_until_keyword(rest, ["then"])
       let after_then = case after_when {
         [lexer.Keyword("then"), ..more] -> more
         _ -> after_when
       }
       let #(then_toks, after_then_block) =
-        collect_until_keyword(after_then, ["when", "else", "end"])
+        token_utils.collect_until_keyword(after_then, ["when", "else", "end"])
       let branch =
         query_ir.CaseBranch(
           when_: parse_expr(when_toks, engine),
@@ -1819,7 +1733,8 @@ fn collect_case_branches(
       )
     }
     [lexer.Keyword("else"), ..rest] -> {
-      let #(else_toks, after_else) = collect_until_keyword(rest, ["end"])
+      let #(else_toks, after_else) =
+        token_utils.collect_until_keyword(rest, ["end"])
       let after_end = case after_else {
         [lexer.Keyword("end"), ..more] -> more
         _ -> after_else
@@ -1833,22 +1748,20 @@ fn collect_case_branches(
         after_end,
       )
     }
-    [lexer.Keyword("end"), ..rest] -> #(
-      query_ir.Case(
-        scrutinee: scrutinee,
-        branches: list.reverse(branches),
-        else_: None,
-      ),
-      rest,
-    )
-    _ -> #(
-      query_ir.Case(
-        scrutinee: scrutinee,
-        branches: list.reverse(branches),
-        else_: None,
-      ),
-      tokens,
-    )
+    _ -> {
+      let after_end = case tokens {
+        [lexer.Keyword("end"), ..rest] -> rest
+        _ -> tokens
+      }
+      #(
+        query_ir.Case(
+          scrutinee: scrutinee,
+          branches: list.reverse(branches),
+          else_: None,
+        ),
+        after_end,
+      )
+    }
   }
 }
 
@@ -1885,46 +1798,13 @@ fn collect_bracket_loop(
   }
 }
 
-fn collect_until_keyword(
-  tokens: List(lexer.Token),
-  stop: List(String),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  collect_until_loop(tokens, stop, 0, [])
-}
-
-fn collect_until_loop(
-  tokens: List(lexer.Token),
-  stop: List(String),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  case tokens {
-    [] -> #(list.reverse(acc), [])
-    [lexer.LParen, ..rest] ->
-      collect_until_loop(rest, stop, depth + 1, [lexer.LParen, ..acc])
-    [lexer.RParen, ..rest] ->
-      collect_until_loop(rest, stop, depth - 1, [lexer.RParen, ..acc])
-    [lexer.Keyword(kw), ..rest] as t if depth == 0 -> {
-      case list.contains(stop, kw) {
-        True -> #(list.reverse(acc), t)
-        False ->
-          collect_until_loop(rest, stop, depth, [lexer.Keyword(kw), ..acc])
-      }
-    }
-    [t, ..rest] -> collect_until_loop(rest, stop, depth, [t, ..acc])
-  }
-}
-
 fn read_qualified_name(
   tokens: List(lexer.Token),
 ) -> #(String, List(lexer.Token)) {
   case tokens {
-    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), ..rest] -> #(
-      string.lowercase(name),
-      rest,
-    )
-    [lexer.Ident(name), ..rest] -> #(string.lowercase(name), rest)
-    [lexer.QuotedIdent(name), ..rest] -> #(string.lowercase(name), rest)
+    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), ..rest]
+    | [lexer.Ident(name), ..rest]
+    | [lexer.QuotedIdent(name), ..rest] -> #(string.lowercase(name), rest)
     _ -> #("", tokens)
   }
 }
@@ -1958,28 +1838,6 @@ fn trim_noise(tokens: List(lexer.Token)) -> List(lexer.Token) {
       _ -> True
     }
   })
-}
-
-fn split_on_as(
-  tokens: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  split_on_as_loop(tokens, 0, [])
-}
-
-fn split_on_as_loop(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  case tokens {
-    [] -> #(list.reverse(acc), [])
-    [lexer.LParen, ..rest] ->
-      split_on_as_loop(rest, depth + 1, [lexer.LParen, ..acc])
-    [lexer.RParen, ..rest] ->
-      split_on_as_loop(rest, depth - 1, [lexer.RParen, ..acc])
-    [lexer.Keyword("as"), ..rest] if depth == 0 -> #(list.reverse(acc), rest)
-    [t, ..rest] -> split_on_as_loop(rest, depth, [t, ..acc])
-  }
 }
 
 fn skip_to_returning_or_end(tokens: List(lexer.Token)) -> List(lexer.Token) {
