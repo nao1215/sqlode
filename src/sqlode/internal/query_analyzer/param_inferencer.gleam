@@ -528,7 +528,7 @@ type InBinding {
 /// `None` when the binding says nothing about it.
 fn bind_to_column(
   binding: InBinding,
-  placeholder: String,
+  raw: String,
   column: model.Column,
 ) -> Option(model.Column) {
   case binding, column.scalar_type {
@@ -536,7 +536,7 @@ fn bind_to_column(
     // `ANY(sqlode.slice(ids))` already expands to one placeholder per
     // element, so a slice stays a list of scalars.
     ArrayOfColumn, scalar_type ->
-      case string.starts_with(placeholder, "__sqlode_slice_") {
+      case placeholder.is_slice_marker(raw) {
         True -> Some(column)
         False ->
           Some(

@@ -7,6 +7,7 @@ import gleam/string
 import sqlode/internal/lexer
 import sqlode/internal/model
 import sqlode/internal/naming
+import sqlode/internal/query_analyzer/placeholder
 import sqlode/internal/query_analyzer/token_utils
 import sqlode/internal/query_ir
 import sqlode/runtime
@@ -384,7 +385,7 @@ fn count_parameters_from_tokens(
   // but contributes one parameter slot per distinct index.
   let marker_count =
     markers
-    |> list.filter_map(extract_marker_index)
+    |> list.filter_map(placeholder.marker_index)
     |> list.unique
     |> list.length
 
@@ -407,20 +408,7 @@ fn count_parameters_from_tokens(
 }
 
 fn is_marker_placeholder(p: String) -> Bool {
-  string.starts_with(p, "__sqlode_param_")
-  || string.starts_with(p, "__sqlode_slice_")
-}
-
-fn extract_marker_index(p: String) -> Result(Int, Nil) {
-  let body = case p {
-    "__sqlode_param_" <> body | "__sqlode_slice_" <> body -> body
-    _ -> p
-  }
-  let without_suffix = case string.ends_with(body, "__") {
-    True -> string.drop_end(body, 2)
-    False -> body
-  }
-  int.parse(without_suffix)
+  string.starts_with(p, "__sqlode_param_") || placeholder.is_slice_marker(p)
 }
 
 pub fn error_to_string(error: ParseError) -> String {
