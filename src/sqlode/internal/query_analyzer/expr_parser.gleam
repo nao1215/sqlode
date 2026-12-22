@@ -178,136 +178,103 @@ fn parse_select_core(
   tokens: List(lexer.Token),
   engine: model.Engine,
 ) -> #(query_ir.SelectCore, List(lexer.Token)) {
-  let #(distinct, after_distinct) = case tokens {
+  let #(distinct, rest) = case tokens {
     [lexer.Keyword("select"), ..rest] ->
       token_utils.skip_select_quantifier(rest)
     _ -> #(False, tokens)
   }
-  let #(select_tokens, rest_after_select) =
-    token_utils.collect_until_keyword(after_distinct, [
+  let #(select_tokens, rest) =
+    token_utils.collect_until_keyword(rest, [
       "from", "where", "group", "having", "order", "limit", "offset", "union",
       "intersect", "except", "window",
     ])
-  let items = parse_select_items(select_tokens, engine)
-  let #(from_list, rest_after_from) = case rest_after_select {
+  let #(from, rest) = case rest {
     [lexer.Keyword("from"), ..rest] -> parse_from_clause(rest, engine)
-    _ -> #([], rest_after_select)
+    _ -> #([], rest)
   }
-  let #(where_expr, rest_after_where) = case rest_after_from {
-    [lexer.Keyword("where"), ..rest] -> {
-      let #(where_toks, after) =
-        token_utils.collect_until_keyword(rest, [
-          "group", "having", "order", "limit", "offset", "union", "intersect",
-          "except", "window",
-        ])
-      #(Some(parse_expr(where_toks, engine)), after)
-    }
-    _ -> #(None, rest_after_from)
-  }
-  let #(group_by, rest_after_group) = case rest_after_where {
-    [lexer.Keyword("group"), lexer.Keyword("by"), ..rest] -> {
-      let #(gb_toks, after) =
-        token_utils.collect_until_keyword(rest, [
-          "having", "order", "limit", "offset", "union", "intersect", "except",
-          "window",
-        ])
-      #(parse_expr_list(gb_toks, engine), after)
-    }
-    _ -> #([], rest_after_where)
-  }
-  let #(having_expr, rest_after_having) = case rest_after_group {
-    [lexer.Keyword("having"), ..rest] -> {
-      let #(h_toks, after) =
-        token_utils.collect_until_keyword(rest, [
-          "order", "limit", "offset", "union", "intersect", "except", "window",
-        ])
-      #(Some(parse_expr(h_toks, engine)), after)
-    }
-    _ -> #(None, rest_after_group)
-  }
-  let rest_after_window = case rest_after_having {
-    [lexer.Keyword("window"), ..rest] -> {
-      let #(_, after) =
-        token_utils.collect_until_keyword(rest, [
-          "order", "limit", "offset", "union", "intersect", "except",
-        ])
-      after
-    }
-    _ -> rest_after_having
-  }
-  let #(order_by, rest_after_order) = case rest_after_window {
-    [lexer.Keyword("order"), lexer.Keyword("by"), ..rest] -> {
-      let #(o_toks, after) =
-        token_utils.collect_until_keyword(rest, [
-          "limit", "offset", "union", "intersect", "except",
-        ])
-      #(parse_order_keys(o_toks, engine), after)
-    }
-    _ -> #([], rest_after_window)
-  }
+  let #(where_tokens, rest) =
+    take_clause(rest, ["where"], [
+      "group", "having", "order", "limit", "offset", "union", "intersect",
+      "except", "window",
+    ])
+  let #(group_by_tokens, rest) =
+    take_clause(rest, ["group", "by"], [
+      "having", "order", "limit", "offset", "union", "intersect", "except",
+      "window",
+    ])
+  let #(having_tokens, rest) =
+    take_clause(rest, ["having"], [
+      "order", "limit", "offset", "union", "intersect", "except", "window",
+    ])
+  let #(_window_tokens, rest) =
+    take_clause(rest, ["window"], [
+      "order", "limit", "offset", "union", "intersect", "except",
+    ])
+  let #(order_by_tokens, rest) =
+    take_clause(rest, ["order", "by"], [
+      "limit", "offset", "union", "intersect", "except",
+    ])
+  let #(limit_tokens, rest) =
+    take_clause(rest, ["limit"], ["offset", "union", "intersect", "except"])
+  let #(offset_tokens, rest) =
+    take_clause(rest, ["offset"], ["union", "intersect", "except"])
+  let #(set_op, rest) = parse_set_op(rest, engine)
+
   // LIMIT handling. MySQL additionally supports the two-argument form
   // `LIMIT offset, count` which assigns in the opposite order from
   // PostgreSQL's `LIMIT count OFFSET offset`. For MySQL we split the
   // collected LIMIT tokens on a top-level comma and populate
   // `offset` / `limit` accordingly; if no comma is present the single
   // expression is a plain count, matching the other dialects.
-  let #(limit, offset_from_limit, rest_after_limit) = case rest_after_order {
-    [lexer.Keyword("limit"), ..rest] -> {
-      let #(l_toks, after) =
-        token_utils.collect_until_keyword(rest, [
-          "offset",
-          "union",
-          "intersect",
-          "except",
-        ])
-      case engine {
-        model.MySQL -> {
-          case token_utils.split_on_commas(l_toks) {
-            [offset_toks, count_toks] -> {
-              // MySQL `LIMIT a, b` means offset=a, count=b — the
-              // OPPOSITE assignment from `LIMIT a OFFSET b`.
-              #(
-                Some(parse_expr(count_toks, engine)),
-                Some(parse_expr(offset_toks, engine)),
-                after,
-              )
-            }
-            _ -> #(Some(parse_expr(l_toks, engine)), None, after)
-          }
-        }
-        model.PostgreSQL | model.SQLite -> #(
-          Some(parse_expr(l_toks, engine)),
-          None,
-          after,
+  let #(limit_tokens, offset_tokens) = case engine, limit_tokens {
+    model.MySQL, Some(tokens) ->
+      case token_utils.split_on_commas(tokens) {
+        [offset, count] -> #(
+          Some(count),
+          option.or(offset_tokens, Some(offset)),
         )
+        _ -> #(limit_tokens, offset_tokens)
       }
-    }
-    _ -> #(None, None, rest_after_order)
+    model.MySQL, None | model.PostgreSQL, _ | model.SQLite, _ -> #(
+      limit_tokens,
+      offset_tokens,
+    )
   }
-  let #(offset, rest_after_offset) = case rest_after_limit {
-    [lexer.Keyword("offset"), ..rest] -> {
-      let #(o_toks, after) =
-        token_utils.collect_until_keyword(rest, ["union", "intersect", "except"])
-      #(Some(parse_expr(o_toks, engine)), after)
-    }
-    _ -> #(offset_from_limit, rest_after_limit)
-  }
-  let #(set_op, remaining) = parse_set_op(rest_after_offset, engine)
+  let parse_optional = option.map(_, parse_expr(_, engine))
   #(
     query_ir.SelectCore(
-      distinct: distinct,
-      select_items: items,
-      from: from_list,
-      where_: where_expr,
-      group_by: group_by,
-      having: having_expr,
-      order_by: order_by,
-      limit: limit,
-      offset: offset,
-      set_op: set_op,
+      distinct:,
+      select_items: parse_select_items(select_tokens, engine),
+      from:,
+      where_: parse_optional(where_tokens),
+      group_by: parse_expr_list(option.unwrap(group_by_tokens, []), engine),
+      having: parse_optional(having_tokens),
+      order_by: parse_order_keys(option.unwrap(order_by_tokens, []), engine),
+      limit: parse_optional(limit_tokens),
+      offset: parse_optional(offset_tokens),
+      set_op:,
     ),
-    remaining,
+    rest,
   )
+}
+
+/// The tokens of the clause that starts with `keywords`, up to the first
+/// of the `stop` keywords, or `None` when `tokens` start with something
+/// else.
+fn take_clause(
+  tokens: List(lexer.Token),
+  keywords: List(String),
+  stop: List(String),
+) -> #(Option(List(lexer.Token)), List(lexer.Token)) {
+  let opening = list.map(keywords, lexer.Keyword)
+  let #(start, rest) = list.split(tokens, list.length(keywords))
+  case start == opening {
+    True -> {
+      let #(clause, after) = token_utils.collect_until_keyword(rest, stop)
+      #(Some(clause), after)
+    }
+    False -> #(None, tokens)
+  }
 }
 
 fn parse_set_op(
@@ -872,14 +839,8 @@ fn parse_update_body(
         [lexer.Keyword("from"), ..rest] -> parse_from_clause(rest, engine)
         _ -> #([], after_set_block)
       }
-      let #(where_expr, after_where) = case after_from {
-        [lexer.Keyword("where"), ..rest] -> {
-          let #(where_toks, after) =
-            token_utils.collect_until_keyword(rest, ["returning"])
-          #(Some(parse_expr(where_toks, engine)), after)
-        }
-        _ -> #(None, after_from)
-      }
+      let #(where_tokens, after_where) =
+        take_clause(after_from, ["where"], ["returning"])
       let returning = parse_returning(after_where, engine)
       query_ir.UpdateStmt(
         ctes: ctes,
@@ -887,7 +848,7 @@ fn parse_update_body(
         alias: alias,
         assignments: assignments,
         from: from_list,
-        where_: where_expr,
+        where_: option.map(where_tokens, parse_expr(_, engine)),
         returning: returning,
       )
     }
@@ -936,21 +897,15 @@ fn parse_delete_body(
         [lexer.Keyword("using"), ..rest] -> parse_from_clause(rest, engine)
         _ -> #([], after_alias)
       }
-      let #(where_expr, after_where) = case after_using {
-        [lexer.Keyword("where"), ..rest] -> {
-          let #(where_toks, after) =
-            token_utils.collect_until_keyword(rest, ["returning"])
-          #(Some(parse_expr(where_toks, engine)), after)
-        }
-        _ -> #(None, after_using)
-      }
+      let #(where_tokens, after_where) =
+        take_clause(after_using, ["where"], ["returning"])
       let returning = parse_returning(after_where, engine)
       query_ir.DeleteStmt(
         ctes: ctes,
         table: table_name,
         alias: alias,
         using: using_list,
-        where_: where_expr,
+        where_: option.map(where_tokens, parse_expr(_, engine)),
         returning: returning,
       )
     }
@@ -1670,35 +1625,18 @@ fn parse_window_spec(
     [lexer.Ident(_), ..rest] -> rest
     _ -> tokens
   }
-  let #(partition_by, rest2) = case rest {
-    [lexer.Keyword("partition"), lexer.Keyword("by"), ..more] -> {
-      let #(p_toks, after) =
-        token_utils.collect_until_keyword(more, [
-          "order",
-          "range",
-          "rows",
-          "groups",
-        ])
-      #(parse_expr_list(p_toks, engine), after)
-    }
-    _ -> #([], rest)
-  }
-  let #(order_by, rest3) = case rest2 {
-    [lexer.Keyword("order"), lexer.Keyword("by"), ..more] -> {
-      let #(o_toks, after) =
-        token_utils.collect_until_keyword(more, ["range", "rows", "groups"])
-      #(parse_order_keys(o_toks, engine), after)
-    }
-    _ -> #([], rest2)
-  }
-  let frame = case rest3 {
+  let #(partition_tokens, rest) =
+    take_clause(rest, ["partition", "by"], ["order", "range", "rows", "groups"])
+  let #(order_tokens, rest) =
+    take_clause(rest, ["order", "by"], ["range", "rows", "groups"])
+  let frame = case rest {
     [] -> None
     other -> Some(other)
   }
   query_ir.WindowSpec(
-    partition_by: partition_by,
-    order_by: order_by,
-    frame: frame,
+    partition_by: parse_expr_list(option.unwrap(partition_tokens, []), engine),
+    order_by: parse_order_keys(option.unwrap(order_tokens, []), engine),
+    frame:,
   )
 }
 

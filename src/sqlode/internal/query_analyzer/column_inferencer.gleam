@@ -45,54 +45,36 @@ fn infer_columns_from_ir(
   catalog: model.Catalog,
 ) -> Result(List(model.ResultItem), AnalysisError) {
   case statement {
-    query_ir.SelectStatement(
-      select_items: items,
-      from: from_items,
-      joins: join_clauses,
-    ) -> {
-      // Fall back to token-based for compound queries or when IR is incomplete
-      case has_compound_keyword(tokens) {
-        True -> infer_columns_from_tokens(query_name, tokens, catalog)
-        False -> {
-          let ir_tables = extract_ir_table_names(from_items, join_clauses)
-          case ir_tables {
-            [] -> infer_columns_from_tokens(query_name, tokens, catalog)
-            _ -> {
-              // Check for embed expressions which need special handling
-              case has_embed_items(items) {
-                True -> infer_columns_from_tokens(query_name, tokens, catalog)
-                False -> {
-                  use augmented <- result.try(augment_with_subquery_tables(
-                    query_name,
-                    tokens,
-                    catalog,
-                  ))
-                  let nullable_tables =
-                    extract_nullable_tables(tokens, ir_tables)
-                  let select_columns = ir_select_items_to_extracted(items)
-                  case select_columns {
-                    [] -> infer_columns_from_tokens(query_name, tokens, catalog)
-                    _ ->
-                      resolve_select_columns(
-                        query_name,
-                        select_columns,
-                        augmented,
-                        case ir_tables {
-                          [first, ..] -> first
-                          [] -> ""
-                        },
-                        ir_tables,
-                        nullable_tables,
-                      )
-                  }
-                }
-              }
-            }
-          }
+    query_ir.SelectStatement(select_items:, from:, joins:) -> {
+      let tables = extract_ir_table_names(from, joins)
+      // Compound queries and `sqlode.embed` need the token-based path,
+      // and so does a select whose IR is incomplete.
+      let needs_tokens =
+        has_compound_keyword(tokens) || has_embed_items(select_items)
+      case needs_tokens, tables, ir_select_items_to_extracted(select_items) {
+        False, [primary, ..], [_, ..] as select_columns -> {
+          use augmented <- result.try(augment_with_subquery_tables(
+            query_name,
+            tokens,
+            catalog,
+          ))
+          resolve_select_columns(
+            query_name,
+            select_columns,
+            augmented,
+            primary,
+            tables,
+            extract_nullable_tables(tokens, tables),
+          )
         }
+        _, _, _ -> infer_columns_from_tokens(query_name, tokens, catalog)
       }
     }
-    _ -> infer_columns_from_tokens(query_name, tokens, catalog)
+    query_ir.InsertStatement(..)
+    | query_ir.UpdateStatement(..)
+    | query_ir.DeleteStatement(..)
+    | query_ir.UnstructuredStatement(..) ->
+      infer_columns_from_tokens(query_name, tokens, catalog)
   }
 }
 
@@ -1008,172 +990,147 @@ fn resolve_select_columns(
   nullable_tables: List(String),
 ) -> Result(List(model.ResultItem), AnalysisError) {
   case columns {
-    [ExtractedColumn(name: "*", ..)] -> {
-      let result_columns =
-        all_tables
-        |> list.flat_map(fn(table_name) {
-          case list.find(catalog.tables, fn(t) { t.name == table_name }) {
-            Ok(table) ->
-              list.map(table.columns, fn(col) {
-                model.ScalarResult(model.ResultColumn(
-                  name: col.name,
-                  scalar_type: col.scalar_type,
-                  nullable: col.nullable
-                    || list.contains(nullable_tables, table_name),
-                  source_table: Some(table_name),
-                ))
-              })
-            Error(_) -> []
-          }
-        })
-      case result_columns {
+    [ExtractedColumn(name: "*", ..)] ->
+      case expand_star(catalog, all_tables, nullable_tables) {
         [] -> Error(TableNotFound(query_name:, table_name: primary_table))
-        _ -> Ok(result_columns)
+        result_columns -> Ok(result_columns)
       }
-    }
     _ ->
       list.try_map(columns, fn(extracted) {
-        let trimmed = string.trim(extracted.name)
-        let lowered = string.lowercase(trimmed)
-        case string.starts_with(lowered, "sqlode.embed(") {
-          True -> {
-            let embed_name =
-              lowered
-              |> string.replace("sqlode.embed(", "")
-              |> string.replace(")", "")
-              |> string.trim
-
-            case
-              catalog.tables
-              |> list.find(fn(table) { table.name == embed_name })
-            {
-              Ok(table) ->
-                Ok([
-                  model.EmbeddedResult(model.EmbeddedColumn(
-                    name: embed_name,
-                    table_name: embed_name,
-                    columns: table.columns,
-                  )),
-                ])
-              Error(_) ->
-                Error(TableNotFound(query_name:, table_name: embed_name))
-            }
-          }
-          False -> {
-            let normalized_name = string.lowercase(trimmed)
-            case column_reference(extracted, normalized_name) {
-              // An expression, aliased or not, is typed from the
-              // expression. Looking its name up as a column would give
-              // `upper(bio) AS name` the type of a `name` column.
-              None ->
-                case extracted.expression_tokens {
-                  Some(expr_tokens) -> {
-                    use #(scalar_type, nullable) <- result.try(
-                      infer_expression_type_from_tokens(
-                        expr_tokens,
-                        catalog,
-                        all_tables,
-                        query_name,
-                      ),
-                    )
-                    Ok([
-                      model.ScalarResult(model.ResultColumn(
-                        name: normalized_name,
-                        scalar_type:,
-                        nullable:,
-                        source_table: None,
-                      )),
-                    ])
-                  }
-                  None ->
-                    Error(ColumnNotFound(
-                      query_name:,
-                      table_name: primary_table,
-                      column_name: normalized_name,
-                    ))
-                }
-              Some(#(Some(table), column_name)) ->
-                case context.find_column(catalog, table, column_name) {
-                  Some(column) ->
-                    Ok([
-                      model.ScalarResult(model.ResultColumn(
-                        name: normalized_name,
-                        scalar_type: column.scalar_type,
-                        nullable: column.nullable
-                          || list.contains(nullable_tables, table),
-                        source_table: Some(table),
-                      )),
-                    ])
-                  None ->
-                    Error(ColumnNotFound(
-                      query_name:,
-                      table_name: table,
-                      column_name:,
-                    ))
-                }
-              Some(#(None, column_name)) ->
-                case
-                  context.find_column_in_tables(
-                    catalog,
-                    all_tables,
-                    column_name,
-                  )
-                {
-                  Ok(Some(#(found_table, column))) ->
-                    Ok([
-                      model.ScalarResult(model.ResultColumn(
-                        name: case extracted.expression_tokens {
-                          None -> column.name
-                          Some(_) -> normalized_name
-                        },
-                        scalar_type: column.scalar_type,
-                        nullable: column.nullable
-                          || list.contains(nullable_tables, found_table),
-                        source_table: Some(found_table),
-                      )),
-                    ])
-                  Error(matching_tables) ->
-                    Error(AmbiguousColumnName(
-                      query_name:,
-                      column_name:,
-                      matching_tables:,
-                    ))
-                  Ok(None) ->
-                    case extracted.expression_tokens {
-                      // A keyword or a name the catalog does not have:
-                      // let the expression path type it or say which
-                      // column is missing.
-                      Some(expr_tokens) -> {
-                        use #(scalar_type, nullable) <- result.try(
-                          infer_expression_type_from_tokens(
-                            expr_tokens,
-                            catalog,
-                            all_tables,
-                            query_name,
-                          ),
-                        )
-                        Ok([
-                          model.ScalarResult(model.ResultColumn(
-                            name: normalized_name,
-                            scalar_type:,
-                            nullable:,
-                            source_table: None,
-                          )),
-                        ])
-                      }
-                      None ->
-                        Error(ColumnNotFound(
-                          query_name:,
-                          table_name: primary_table,
-                          column_name:,
-                        ))
-                    }
-                }
-            }
-          }
+        let name = string.lowercase(string.trim(extracted.name))
+        case name {
+          "sqlode.embed(" <> _ -> resolve_embed(query_name, name, catalog)
+          _ ->
+            resolve_select_column(
+              query_name,
+              name,
+              extracted,
+              catalog,
+              primary_table,
+              all_tables,
+              nullable_tables,
+            )
+            |> result.map(model.ScalarResult)
         }
       })
-      |> result.map(list.flatten)
+  }
+}
+
+/// The columns `*` stands for: every column of every table in scope.
+fn expand_star(
+  catalog: model.Catalog,
+  all_tables: List(String),
+  nullable_tables: List(String),
+) -> List(model.ResultItem) {
+  list.flat_map(all_tables, fn(table_name) {
+    case list.find(catalog.tables, fn(t) { t.name == table_name }) {
+      Ok(table) ->
+        list.map(table.columns, fn(column) {
+          table_column(column.name, table_name, column, nullable_tables)
+          |> model.ScalarResult
+        })
+      Error(Nil) -> []
+    }
+  })
+}
+
+/// A result column called `name` that reads `column` of `table_name`.
+/// An outer join can make every column of the table nullable.
+fn table_column(
+  name: String,
+  table_name: String,
+  column: model.Column,
+  nullable_tables: List(String),
+) -> model.ResultColumn {
+  model.ResultColumn(
+    name:,
+    scalar_type: column.scalar_type,
+    nullable: column.nullable || list.contains(nullable_tables, table_name),
+    source_table: Some(table_name),
+  )
+}
+
+/// Resolve `sqlode.embed(table)`, already lowercased.
+fn resolve_embed(
+  query_name: String,
+  macro_call: String,
+  catalog: model.Catalog,
+) -> Result(model.ResultItem, AnalysisError) {
+  let embed_name =
+    macro_call
+    |> string.replace("sqlode.embed(", "")
+    |> string.replace(")", "")
+    |> string.trim
+  case list.find(catalog.tables, fn(t) { t.name == embed_name }) {
+    Ok(table) ->
+      Ok(
+        model.EmbeddedResult(model.EmbeddedColumn(
+          name: embed_name,
+          table_name: embed_name,
+          columns: table.columns,
+        )),
+      )
+    Error(Nil) -> Error(TableNotFound(query_name:, table_name: embed_name))
+  }
+}
+
+/// Resolve one select item to the column called `name` in the result.
+fn resolve_select_column(
+  query_name: String,
+  name: String,
+  extracted: ExtractedColumn,
+  catalog: model.Catalog,
+  primary_table: String,
+  all_tables: List(String),
+  nullable_tables: List(String),
+) -> Result(model.ResultColumn, AnalysisError) {
+  let from_expression = fn(column_name) {
+    case extracted.expression_tokens {
+      Some(tokens) -> {
+        use #(scalar_type, nullable) <- result.map(
+          infer_expression_type_from_tokens(
+            tokens,
+            catalog,
+            all_tables,
+            query_name,
+          ),
+        )
+        model.ResultColumn(name:, scalar_type:, nullable:, source_table: None)
+      }
+      None ->
+        Error(ColumnNotFound(
+          query_name:,
+          table_name: primary_table,
+          column_name:,
+        ))
+    }
+  }
+  case column_reference(extracted, name) {
+    // An expression, aliased or not, is typed from the expression.
+    // Looking its name up as a column would give `upper(bio) AS name`
+    // the type of a `name` column.
+    None -> from_expression(name)
+    Some(#(Some(table), column_name)) ->
+      case context.find_column(catalog, table, column_name) {
+        Some(column) -> Ok(table_column(name, table, column, nullable_tables))
+        None ->
+          Error(ColumnNotFound(query_name:, table_name: table, column_name:))
+      }
+    Some(#(None, column_name)) ->
+      case context.find_column_in_tables(catalog, all_tables, column_name) {
+        Ok(Some(#(table, column))) -> {
+          let name = case extracted.expression_tokens {
+            None -> column.name
+            Some(_) -> name
+          }
+          Ok(table_column(name, table, column, nullable_tables))
+        }
+        // A keyword or a name the catalog does not have: let the
+        // expression path type it or say which column is missing.
+        Ok(None) -> from_expression(column_name)
+        Error(matching_tables) ->
+          Error(AmbiguousColumnName(query_name:, column_name:, matching_tables:))
+      }
   }
 }
 

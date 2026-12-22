@@ -39,129 +39,108 @@ pub fn parse_files(
   entries: List(#(String, String)),
   engine: model.Engine,
 ) -> Result(#(model.Catalog, List(SchemaWarning)), ParseError) {
-  entries
-  |> list.try_fold(
-    ParsedSchema(tables: [], enums: [], warnings: []),
-    fn(acc, entry) {
+  let empty = ParsedSchema(tables: [], enums: [], warnings: [])
+  use schema <- result.map(
+    list.try_fold(entries, empty, fn(schema, entry) {
       let #(path, content) = entry
-      use parsed <- result.try(parse_content(
-        path,
-        content,
-        acc.tables,
-        acc.enums,
-        engine,
-      ))
-      Ok(ParsedSchema(
-        tables: parsed.tables,
-        enums: parsed.enums,
-        warnings: list.append(acc.warnings, parsed.warnings),
-      ))
-    },
+      parse_content(path, content, schema, engine)
+    }),
   )
-  |> result.map(fn(schema) {
-    #(
-      model.Catalog(tables: schema.tables, enums: schema.enums),
-      schema.warnings,
-    )
-  })
+  #(model.Catalog(tables: schema.tables, enums: schema.enums), schema.warnings)
 }
 
-/// Parse a single schema file. Accepts the catalog accumulated from
-/// previously-parsed files so migration-history fixtures that split
+/// Parse a single schema file on top of the schema accumulated from
+/// previously-parsed files, so migration-history fixtures that split
 /// CREATE TABLE and later ALTER statements across files can still
 /// apply the ALTERs against the real table list.
 fn parse_content(
   path: String,
   content: String,
-  existing_tables: List(model.Table),
-  known_enums: List(model.EnumDef),
+  schema: ParsedSchema,
   engine: model.Engine,
 ) -> Result(ParsedSchema, ParseError) {
   let tokens = lexer.tokenize(content, engine)
   let statements = split_token_statements(tokens, [], [])
 
-  let enums =
-    statements
-    |> list.filter_map(fn(stmt_tokens) {
-      case is_create_enum_tokens(stmt_tokens) {
-        True -> parse_create_enum_from_tokens(stmt_tokens)
-        False -> Error(Nil)
-      }
-    })
-
-  let all_enums = list.append(known_enums, enums)
+  let enums = list.filter_map(statements, parse_create_enum_from_tokens)
 
   // Seed the fold with tables from earlier files in reverse, matching
   // the newest-first convention used inside the fold; the final
   // `list.reverse` restores declaration order.
-  let initial_tables = list.reverse(existing_tables)
-
-  use #(tables, final_enums, warnings) <- result.try(
-    statements
-    |> list.try_fold(#(initial_tables, all_enums, []), fn(acc, stmt_tokens) {
-      let #(tables, current_enums, warnings) = acc
-      case is_create_view_tokens(stmt_tokens) {
-        True -> {
-          let #(maybe_table, view_warnings) =
-            parse_create_view_from_tokens(stmt_tokens, list.reverse(tables))
-          let new_warnings = list.append(warnings, view_warnings)
-          Ok(case maybe_table {
-            Some(table) -> #([table, ..tables], current_enums, new_warnings)
-            None -> #(tables, current_enums, new_warnings)
-          })
-        }
-        False ->
-          case is_alter_table_add_column_tokens(stmt_tokens) {
-            True -> {
-              use #(new_tables, added_enums) <- result.try(
-                apply_alter_table_add_column(
-                  path,
-                  stmt_tokens,
-                  current_enums,
-                  tables,
-                  engine,
-                ),
-              )
-              Ok(#(
-                new_tables,
-                list.append(current_enums, added_enums),
-                warnings,
-              ))
-            }
-            False -> {
-              use stmt_result <- result.try(parse_statement_tokens(
-                path,
-                stmt_tokens,
-                current_enums,
-                engine,
-              ))
-              case stmt_result {
-                CreateTableResult(table:, new_enums:) ->
-                  Ok(#(
-                    [table, ..tables],
-                    list.append(current_enums, new_enums),
-                    warnings,
-                  ))
-                DDLApplied(action:) -> {
-                  use #(new_tables, new_enums) <- result.try(apply_ddl_action(
-                    action,
-                    path,
-                    tables,
-                    current_enums,
-                    engine,
-                  ))
-                  Ok(#(new_tables, new_enums, warnings))
-                }
-                Ignored -> Ok(#(tables, current_enums, warnings))
-              }
-            }
-          }
-      }
-    })
-    |> result.map(fn(triple) { #(list.reverse(triple.0), triple.1, triple.2) }),
+  let initial =
+    ParsedSchema(
+      ..schema,
+      tables: list.reverse(schema.tables),
+      enums: list.append(schema.enums, enums),
+    )
+  use schema <- result.map(
+    list.try_fold(statements, initial, fn(schema, stmt_tokens) {
+      apply_statement(path, schema, stmt_tokens, engine)
+    }),
   )
+  ParsedSchema(..schema, tables: list.reverse(schema.tables))
+}
 
-  Ok(ParsedSchema(tables:, enums: final_enums, warnings:))
+/// Apply one statement to the schema read so far, whose tables are
+/// newest first.
+fn apply_statement(
+  path: String,
+  schema: ParsedSchema,
+  tokens: List(lexer.Token),
+  engine: model.Engine,
+) -> Result(ParsedSchema, ParseError) {
+  let ParsedSchema(tables:, enums:, warnings:) = schema
+  case is_create_view_tokens(tokens), is_alter_table_add_column_tokens(tokens) {
+    True, _ -> {
+      let #(view, view_warnings) =
+        parse_create_view_from_tokens(tokens, list.reverse(tables))
+      let tables = case view {
+        Some(table) -> [table, ..tables]
+        None -> tables
+      }
+      let warnings = list.append(warnings, view_warnings)
+      Ok(ParsedSchema(..schema, tables:, warnings:))
+    }
+    False, True -> {
+      use #(tables, added_enums) <- result.map(apply_alter_table_add_column(
+        path,
+        tokens,
+        enums,
+        tables,
+        engine,
+      ))
+      ParsedSchema(..schema, tables:, enums: list.append(enums, added_enums))
+    }
+    False, False -> {
+      use statement <- result.try(parse_statement_tokens(
+        path,
+        tokens,
+        enums,
+        engine,
+      ))
+      case statement {
+        CreateTableResult(table:, new_enums:) ->
+          Ok(
+            ParsedSchema(
+              ..schema,
+              tables: [table, ..tables],
+              enums: list.append(enums, new_enums),
+            ),
+          )
+        DDLApplied(action:) -> {
+          use #(tables, enums) <- result.map(apply_ddl_action(
+            action,
+            path,
+            tables,
+            enums,
+            engine,
+          ))
+          ParsedSchema(..schema, tables:, enums:)
+        }
+        Ignored -> Ok(schema)
+      }
+    }
+  }
 }
 
 // --- Lexer-based helpers ---
@@ -187,28 +166,14 @@ fn split_token_statements(
   }
 }
 
-/// Check if a token list represents a CREATE TYPE ... AS ENUM statement.
+/// Parse a `CREATE TYPE name AS ENUM (...)` statement; any other
+/// statement is an `Error(Nil)`.
 /// `type` arrives as `Ident(_)` (case-preserving) because the lexer no
 /// longer treats `type` as a keyword — `type` is a common
 /// column name and reserving it tripped legitimate SELECT queries.
 /// The case-insensitive guard is needed because `Ident` preserves the
 /// original spelling, unlike `Keyword` which the lexer normalises to
 /// lowercase.
-fn is_create_enum_tokens(tokens: List(lexer.Token)) -> Bool {
-  case tokens {
-    [
-      lexer.Keyword("create"),
-      lexer.Ident(t),
-      _,
-      lexer.Keyword("as"),
-      lexer.Keyword("enum"),
-      ..
-    ] -> string.lowercase(t) == "type"
-    _ -> False
-  }
-}
-
-/// Parse a CREATE TYPE name AS ENUM (...) from tokens, handling escaped quotes correctly.
 fn parse_create_enum_from_tokens(
   tokens: List(lexer.Token),
 ) -> Result(model.EnumDef, Nil) {

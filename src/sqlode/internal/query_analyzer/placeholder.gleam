@@ -7,7 +7,6 @@ import sqlode/internal/char_utils
 import sqlode/internal/lexer
 import sqlode/internal/model
 import sqlode/internal/naming
-import sqlode/internal/query_analyzer/context.{type AnalyzerContext}
 import sqlode/internal/query_analyzer/token_utils
 import sqlode/runtime
 
@@ -16,12 +15,12 @@ pub type PlaceholderOccurrence {
 }
 
 pub fn extract(
-  ctx: AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   engine: model.Engine,
   tokens: List(lexer.Token),
 ) -> List(PlaceholderOccurrence) {
   let placeholder_tokens = token_utils.extract_placeholders(tokens)
-  build_occurrences(ctx, engine, placeholder_tokens, 1, dict.new(), [])
+  build_occurrences(naming_ctx, engine, placeholder_tokens, 1, dict.new(), [])
 }
 
 pub fn unique(
@@ -175,7 +174,7 @@ fn sequential_placeholder(engine: model.Engine) -> Bool {
 }
 
 fn build_occurrences(
-  ctx: AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   engine: model.Engine,
   tokens: List(String),
   occurrence: Int,
@@ -197,8 +196,8 @@ fn build_occurrences(
           #(index, occurrence + 1, seen)
         }
       }
-      let default_name = default_param_name(ctx, token, index)
-      build_occurrences(ctx, engine, rest, next_occurrence, seen, [
+      let default_name = default_param_name(naming_ctx, token, index)
+      build_occurrences(naming_ctx, engine, rest, next_occurrence, seen, [
         PlaceholderOccurrence(index:, token:, default_name:),
         ..acc
       ])
@@ -207,12 +206,12 @@ fn build_occurrences(
 }
 
 fn default_param_name(
-  ctx: AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   token: String,
   index: Int,
 ) -> String {
   case named_placeholder_name(token) {
-    Some(name) -> naming.to_snake_case(ctx.naming, name)
+    Some(name) -> naming.to_snake_case(naming_ctx, name)
     None -> "param" <> int.to_string(index)
   }
 }

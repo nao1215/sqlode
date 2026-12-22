@@ -1,3 +1,4 @@
+import gleam/bool
 import gleam/dict
 import gleam/int
 import gleam/list
@@ -150,78 +151,55 @@ fn finalize_pending(
 ) -> Result(List(query_ir.TokenizedQuery), ParseError) {
   case pending {
     None -> Ok(parsed_rev)
-    Some(PendingQuery(name:, function_name:, command:, start_line:, body_rev:)) -> {
-      let sql =
-        body_rev
-        |> list.reverse
-        |> string.join("\n")
-        |> string.trim
+    Some(PendingQuery(
+      name:,
+      function_name:,
+      command:,
+      start_line: line,
+      body_rev:,
+    )) -> {
+      let sql = body_rev |> list.reverse |> string.join("\n") |> string.trim
+      use <- bool.guard(sql == "", Error(MissingSql(path:, line:, name:)))
 
-      case sql == "" {
-        True -> Error(MissingSql(path:, line: start_line, name:))
-        False -> {
-          // Phase 1: Tokenize the raw SQL
-          let tokens = lexer.tokenize(sql, engine)
+      // Expand the `@name` shorthands (not on MySQL), then the
+      // sqlode.arg/narg/slice(...) macros. The checks run on what is
+      // left, so every placeholder they see was written by the user.
+      let #(tokens, at_macros, next_idx) =
+        expand_at_name_tokens(engine, lexer.tokenize(sql, engine), 1)
+      let #(tokens, expanded_macros) = expand_macro_tokens(tokens, next_idx)
 
-          // Phase 2: Expand @name shorthands in token list (non-MySQL)
-          let #(tokens, at_macros, next_idx) =
-            expand_at_name_tokens(engine, tokens, 1)
-
-          // Phase 3: Expand sqlode.arg/narg/slice(...) macros in token list
-          let #(tokens, expanded_macros) = expand_macro_tokens(tokens, next_idx)
-
-          let macros = list.append(at_macros, expanded_macros)
-
-          // Phase 4: Validate remaining raw placeholders match the engine
-          case
-            find_sqlc_macro(tokens),
-            validate_placeholder_syntax(engine, tokens)
-          {
-            Ok(macro_name), _ ->
-              Error(SqlcMacro(path:, line: start_line, name:, macro_name:))
-            Error(Nil), Error(token) ->
-              Error(InvalidPlaceholder(
-                path:,
-                line: start_line,
-                name:,
-                engine:,
-                token:,
-              ))
-            Error(Nil), Ok(Nil) ->
-              case validate_upsert_tails(engine, tokens) {
-                Error(tail) ->
-                  Error(WrongEngineUpsert(
-                    path:,
-                    line: start_line,
-                    name:,
-                    engine:,
-                    tail:,
-                  ))
-                Ok(Nil) ->
-                  case validate_sqlite_numbered_placeholders(engine, tokens) {
-                    Error(indices) ->
-                      Error(SparseNumberedPlaceholders(
-                        path:,
-                        line: start_line,
-                        name:,
-                        indices:,
-                      ))
-                    Ok(Nil) ->
-                      Ok(finalize_ok(
-                        parsed_rev,
-                        name:,
-                        function_name:,
-                        command:,
-                        path:,
-                        tokens:,
-                        macros:,
-                        engine:,
-                      ))
-                  }
-              }
-          }
-        }
-      }
+      use Nil <- result.try(case find_sqlc_macro(tokens) {
+        Ok(macro_name) -> Error(SqlcMacro(path:, line:, name:, macro_name:))
+        Error(Nil) -> Ok(Nil)
+      })
+      use Nil <- result.try(
+        validate_placeholder_syntax(engine, tokens)
+        |> result.map_error(fn(token) {
+          InvalidPlaceholder(path:, line:, name:, engine:, token:)
+        }),
+      )
+      use Nil <- result.try(
+        validate_upsert_tails(engine, tokens)
+        |> result.map_error(fn(tail) {
+          WrongEngineUpsert(path:, line:, name:, engine:, tail:)
+        }),
+      )
+      use Nil <- result.map(
+        validate_sqlite_numbered_placeholders(engine, tokens)
+        |> result.map_error(fn(indices) {
+          SparseNumberedPlaceholders(path:, line:, name:, indices:)
+        }),
+      )
+      finalize_ok(
+        parsed_rev,
+        name:,
+        function_name:,
+        command:,
+        path:,
+        tokens:,
+        macros: list.append(at_macros, expanded_macros),
+        engine:,
+      )
     }
   }
 }

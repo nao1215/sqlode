@@ -171,14 +171,6 @@ fn scalar_type_label(t: model.ScalarType) -> String {
   }
 }
 
-pub type AnalyzerContext {
-  AnalyzerContext(naming: naming.NamingContext)
-}
-
-pub fn new(naming_ctx: naming.NamingContext) -> AnalyzerContext {
-  AnalyzerContext(naming: naming_ctx)
-}
-
 pub fn find_column(
   catalog: model.Catalog,
   table_name: String,
