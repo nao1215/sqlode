@@ -2346,7 +2346,8 @@ pub fn expr_parser_skips_on_duplicate_key_update_for_postgresql_test() {
 pub fn expr_parser_mysql_limit_offset_count_test() {
   let sql = "SELECT id FROM items LIMIT 10, 5;"
   let tokens = lexer.tokenize(sql, model.MySQL)
-  let #(core, _rest) = expr_parser.parse_select_core(tokens, model.MySQL)
+  let assert query_ir.SelectStmt(core:, ..) =
+    expr_parser.parse_stmt(tokens, model.MySQL)
   case core.offset {
     Some(query_ir.NumberLit(value)) -> value |> should.equal("10")
     other -> should.equal(other, Some(query_ir.NumberLit(value: "10")))
@@ -2363,7 +2364,8 @@ pub fn expr_parser_mysql_limit_offset_count_test() {
 pub fn expr_parser_postgresql_limit_offset_test() {
   let sql = "SELECT id FROM items LIMIT 5 OFFSET 10;"
   let tokens = lexer.tokenize(sql, model.PostgreSQL)
-  let #(core, _rest) = expr_parser.parse_select_core(tokens, model.PostgreSQL)
+  let assert query_ir.SelectStmt(core:, ..) =
+    expr_parser.parse_stmt(tokens, model.PostgreSQL)
   case core.limit {
     Some(query_ir.NumberLit(value)) -> value |> should.equal("5")
     other -> should.equal(other, Some(query_ir.NumberLit(value: "5")))

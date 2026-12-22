@@ -187,7 +187,7 @@ fn parse_ident_list(tokens: List(lexer.Token)) -> List(String) {
 // SELECT parsing
 // ============================================================
 
-pub fn parse_select_core(
+fn parse_select_core(
   tokens: List(lexer.Token),
   engine: model.Engine,
 ) -> #(query_ir.SelectCore, List(lexer.Token)) {
