@@ -31,10 +31,7 @@ pub fn render(
   // `models.` qualifier in the record field types still needs the
   // module import.
   let needs_models_for_rich =
-    { type_mapping == model.StrongMapping || type_mapping == model.RichMapping }
-    && list.any(queries, fn(q) {
-      list.any(q.params, fn(p) { type_mapping.is_rich_type(p.scalar_type) })
-    })
+    common.params_need_rich_types(queries, type_mapping)
 
   let runtime_import_line = "import " <> runtime_import <> ".{type Value}"
 
@@ -116,11 +113,11 @@ fn render_params_declaration(
       let values_body = case has_slices {
         True ->
           "  list.flatten(["
-          <> string.join(param_accessors_flattened(params, type_mapping), ", ")
+          <> render_each(params, render_param_values(_, type_mapping))
           <> "])"
         False ->
           "  ["
-          <> string.join(param_accessors(params, type_mapping), ", ")
+          <> render_each(params, render_param_value(_, type_mapping))
           <> "]"
       }
       string.join(
@@ -129,7 +126,9 @@ fn render_params_declaration(
           "  "
             <> type_name
             <> "("
-            <> string.join(param_fields(params, type_mapping), ", ")
+            <> render_each(params, fn(param) {
+            param.field_name <> ": " <> common.param_type(param, type_mapping)
+          })
             <> ")",
           "}",
           "",
@@ -147,31 +146,11 @@ fn render_params_declaration(
   }
 }
 
-fn param_fields(
+fn render_each(
   params: List(model.QueryParam),
-  type_mapping: model.TypeMapping,
-) -> List(String) {
-  params
-  |> list.map(fn(param) {
-    let base_type = common.qualified_field_type(param.scalar_type, type_mapping)
-    let typed = case param.is_list {
-      True -> "List(" <> base_type <> ")"
-      False ->
-        case param.nullable {
-          True -> "Option(" <> base_type <> ")"
-          False -> base_type
-        }
-    }
-    param.field_name <> ": " <> typed
-  })
-}
-
-fn param_accessors(
-  params: List(model.QueryParam),
-  type_mapping: model.TypeMapping,
-) -> List(String) {
-  params
-  |> list.map(render_param_value(_, type_mapping))
+  render_param: fn(model.QueryParam) -> String,
+) -> String {
+  params |> list.map(render_param) |> string.join(", ")
 }
 
 // ============================================================
@@ -183,17 +162,11 @@ fn param_accessors(
 type ValueEncoder {
   /// A direct runtime call: `runtime.String(value)`
   DirectEncode(runtime_fn: String)
-  /// Unwrap through a model function first: `runtime.Int(models.unwrap(value))`
-  UnwrapEncode(runtime_fn: String, unwrap_fn: String)
-  /// Encode an enum: `runtime.String(models.status_to_string(value))`
-  EnumEncode(runtime_fn: String, to_string_fn: String)
-  /// Pipe the value through a user-provided codec hook before the
-  /// runtime encoder: `runtime.Int(types.user_id_to_int(value))`. Used
-  /// for `CustomType` overrides that opted into explicit codec hooks,
-  /// such as opaque domain types. The hook is rendered
-  /// module-qualified when the type's `gleam_type` carried a module
-  /// prefix, matching the import shape of `custom_type_imports`.
-  HookEncode(runtime_fn: String, hook_call: String)
+  /// Convert the value with `convert_fn` before the runtime call:
+  /// `runtime.String(models.status_to_string(value))`. The function
+  /// unwraps a strong type, writes an enum or set as a string, or is a
+  /// user's codec hook (`types.user_id_to_int`).
+  ConvertEncode(runtime_fn: String, convert_fn: String)
   /// Encode an array: `runtime.Array(list.map(value, element_encoder))`
   ArrayEncode(element_encoder: ValueEncoder)
 }
@@ -203,46 +176,40 @@ fn plan_encoding(
   scalar_type: model.ScalarType,
   type_mapping_mode: model.TypeMapping,
 ) -> ValueEncoder {
+  let runtime_fn = type_mapping.scalar_type_to_runtime_function(scalar_type)
   case scalar_type {
-    model.EnumType(name) -> {
-      let runtime_fn = type_mapping.scalar_type_to_runtime_function(scalar_type)
-      let to_str = "models." <> type_mapping.enum_to_string_fn(name)
-      EnumEncode(runtime_fn:, to_string_fn: to_str)
-    }
-    // SetType reuses the EnumEncode shape: project the
-    // `List(<Name>Value)` field through `<name>_set_to_string` (the
-    // helper emitted by `codegen/models.gleam`) before handing the
-    // resulting comma-joined `String` to `runtime.String`.
-    model.SetType(name) -> {
-      let runtime_fn = type_mapping.scalar_type_to_runtime_function(scalar_type)
-      let to_str = "models." <> type_mapping.set_to_string_fn(name)
-      EnumEncode(runtime_fn:, to_string_fn: to_str)
-    }
-    model.ArrayType(element) -> {
-      let inner = plan_encoding(element, type_mapping_mode)
-      ArrayEncode(element_encoder: inner)
-    }
-    // Custom override with explicit codec hooks: pipe
-    // the user value through the encode hook before the underlying
-    // runtime encoder. Branches above ArrayType / EnumType fall
-    // through to the legacy paths so wrapped collections still work.
-    model.CustomType(module:, codec: option.Some(hooks), ..) -> {
-      let runtime_fn = type_mapping.scalar_type_to_runtime_function(scalar_type)
-      let hook_call = common.qualified_hook_call(module, hooks.encode)
-      HookEncode(runtime_fn:, hook_call:)
-    }
-    _ -> {
-      let runtime_fn = type_mapping.scalar_type_to_runtime_function(scalar_type)
-      case type_mapping_mode {
-        model.StrongMapping ->
-          case type_mapping.strong_type_unwrap_fn(scalar_type) {
-            option.Some(fn_name) ->
-              UnwrapEncode(runtime_fn:, unwrap_fn: "models." <> fn_name)
-            option.None -> DirectEncode(runtime_fn:)
-          }
-        _ -> DirectEncode(runtime_fn:)
+    model.ArrayType(element) ->
+      ArrayEncode(element_encoder: plan_encoding(element, type_mapping_mode))
+    model.EnumType(name) ->
+      ConvertEncode(
+        runtime_fn:,
+        convert_fn: "models." <> type_mapping.enum_to_string_fn(name),
+      )
+    // The `List(<Name>Value)` field goes through `<name>_set_to_string`
+    // (the helper emitted by `codegen/models.gleam`), which joins the
+    // values with commas.
+    model.SetType(name) ->
+      ConvertEncode(
+        runtime_fn:,
+        convert_fn: "models." <> type_mapping.set_to_string_fn(name),
+      )
+    // The hook is module-qualified when the type's `gleam_type` carried
+    // a module prefix, matching the import that `custom_type_imports`
+    // writes.
+    model.CustomType(module:, codec: option.Some(hooks), ..) ->
+      ConvertEncode(
+        runtime_fn:,
+        convert_fn: common.qualified_hook_call(module, hooks.encode),
+      )
+    _ ->
+      case type_mapping_mode, type_mapping.strong_type_unwrap_fn(scalar_type) {
+        model.StrongMapping, option.Some(unwrap_fn) ->
+          ConvertEncode(runtime_fn:, convert_fn: "models." <> unwrap_fn)
+        model.StrongMapping, option.None
+        | model.RichMapping, _
+        | model.StringMapping, _
+        -> DirectEncode(runtime_fn:)
       }
-    }
   }
 }
 
@@ -250,16 +217,8 @@ fn plan_encoding(
 fn render_encoder_fn(encoder: ValueEncoder) -> String {
   case encoder {
     DirectEncode(runtime_fn:) -> runtime_fn
-    UnwrapEncode(runtime_fn:, unwrap_fn:) ->
-      "fn(v) { " <> runtime_fn <> "(" <> unwrap_fn <> "(v)) }"
-    EnumEncode(runtime_fn:, to_string_fn:) ->
-      "fn(v) { " <> runtime_fn <> "(" <> to_string_fn <> "(v)) }"
-    HookEncode(runtime_fn:, hook_call:) ->
-      "fn(v) { " <> runtime_fn <> "(" <> hook_call <> "(v)) }"
-    ArrayEncode(element_encoder:) -> {
-      let mapper = render_encoder_fn(element_encoder)
-      "fn(v) { runtime.Array(list.map(v, " <> mapper <> ")) }"
-    }
+    ConvertEncode(..) | ArrayEncode(..) ->
+      "fn(v) { " <> render_encoder_apply(encoder, "v") <> " }"
   }
 }
 
@@ -267,12 +226,8 @@ fn render_encoder_fn(encoder: ValueEncoder) -> String {
 fn render_encoder_apply(encoder: ValueEncoder, value_expr: String) -> String {
   case encoder {
     DirectEncode(runtime_fn:) -> runtime_fn <> "(" <> value_expr <> ")"
-    UnwrapEncode(runtime_fn:, unwrap_fn:) ->
-      runtime_fn <> "(" <> unwrap_fn <> "(" <> value_expr <> "))"
-    EnumEncode(runtime_fn:, to_string_fn:) ->
-      runtime_fn <> "(" <> to_string_fn <> "(" <> value_expr <> "))"
-    HookEncode(runtime_fn:, hook_call:) ->
-      runtime_fn <> "(" <> hook_call <> "(" <> value_expr <> "))"
+    ConvertEncode(runtime_fn:, convert_fn:) ->
+      runtime_fn <> "(" <> convert_fn <> "(" <> value_expr <> "))"
     ArrayEncode(element_encoder:) -> {
       let mapper = render_encoder_fn(element_encoder)
       "runtime.Array(list.map(" <> value_expr <> ", " <> mapper <> "))"
@@ -296,27 +251,18 @@ fn render_param_value(
   }
 }
 
-/// Render param values for queries with slice params.
-/// Scalars are wrapped in singleton lists, slices are mapped.
-fn param_accessors_flattened(
-  params: List(model.QueryParam),
-  type_mapping: model.TypeMapping,
-) -> List(String) {
-  params
-  |> list.map(fn(param) {
-    case param.is_list {
-      True -> render_list_param_mapper(param, type_mapping)
-      False -> "[" <> render_param_value(param, type_mapping) <> "]"
-    }
-  })
-}
-
-fn render_list_param_mapper(
+/// Render one parameter of a query with slice parameters as a list: a
+/// scalar as a singleton list, a slice as its mapped elements.
+fn render_param_values(
   param: model.QueryParam,
   type_mapping_mode: model.TypeMapping,
 ) -> String {
-  let value_expr = "params." <> param.field_name
-  let encoder = plan_encoding(param.scalar_type, type_mapping_mode)
-  let mapper = render_encoder_fn(encoder)
-  "list.map(" <> value_expr <> ", " <> mapper <> ")"
+  case param.is_list {
+    True -> {
+      let encoder = plan_encoding(param.scalar_type, type_mapping_mode)
+      let mapper = render_encoder_fn(encoder)
+      "list.map(params." <> param.field_name <> ", " <> mapper <> ")"
+    }
+    False -> "[" <> render_param_value(param, type_mapping_mode) <> "]"
+  }
 }

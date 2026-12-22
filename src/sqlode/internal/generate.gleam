@@ -413,12 +413,9 @@ fn base_output_files(
   let model.SqlBlock(gleam:, ..) = block
   let model.GleamOutput(out:, ..) = gleam
 
-  let has_row_types =
-    list.any(analyzed, fn(query) {
-      model.is_result_command(query.base.command)
-      && !list.is_empty(query.result_columns)
-    })
-  let has_models = has_row_types || !list.is_empty(catalog.tables)
+  let has_models =
+    list.any(analyzed, common.has_result_columns)
+    || !list.is_empty(catalog.tables)
 
   let files = [
     writer.GeneratedFile(
@@ -501,12 +498,7 @@ fn read_runtime_source() -> Result(String, Nil) {
     "build/packages/sqlode/src/sqlode/runtime.gleam",
     "build/dev/erlang/sqlode/src/sqlode/runtime.gleam",
   ]
-  list.find_map(candidates, fn(path) {
-    case simplifile.read(path) {
-      Ok(content) -> Ok(content)
-      Error(_) -> Error(Nil)
-    }
-  })
+  list.find_map(candidates, simplifile.read)
 }
 
 /// Drop tables and enums from the catalog that no generated query
@@ -560,31 +552,22 @@ fn collect_referenced_enums(
   let from_tables =
     retained_tables
     |> list.flat_map(fn(t) { t.columns })
-    |> list.filter_map(fn(c) { enum_name(c.scalar_type) })
+    |> list.map(fn(c) { c.scalar_type })
 
   let from_query_columns =
     queries
-    |> list.flat_map(fn(q) {
-      list.flat_map(q.result_columns, fn(item) {
-        case item {
-          model.ScalarResult(col) ->
-            case enum_name(col.scalar_type) {
-              Ok(name) -> [name]
-              Error(Nil) -> []
-            }
-          model.EmbeddedResult(embed) ->
-            list.filter_map(embed.columns, fn(c) { enum_name(c.scalar_type) })
-        }
-      })
+    |> list.flat_map(fn(q) { q.result_columns })
+    |> list.flat_map(fn(item) {
+      case item {
+        model.ScalarResult(column) -> [column.scalar_type]
+        model.EmbeddedResult(embedded) ->
+          list.map(embedded.columns, fn(c) { c.scalar_type })
+      }
     })
 
-  let from_query_params =
-    queries
-    |> list.flat_map(fn(q) {
-      list.filter_map(q.params, fn(p) { enum_name(p.scalar_type) })
-    })
-
-  list.append(from_tables, list.append(from_query_columns, from_query_params))
+  [from_tables, from_query_columns, common.param_scalar_types(queries)]
+  |> list.flatten
+  |> list.filter_map(enum_name)
   |> list.unique
 }
 
@@ -1045,11 +1028,10 @@ fn columns_match(
   result_columns: List(model.ResultItem),
   table_columns: List(model.Column),
 ) -> Bool {
-  case list.length(result_columns) == list.length(table_columns) {
-    False -> False
-    True ->
-      list.zip(result_columns, table_columns)
-      |> list.all(fn(pair) {
+  case list.strict_zip(result_columns, table_columns) {
+    Error(Nil) -> False
+    Ok(pairs) ->
+      list.all(pairs, fn(pair) {
         let #(rc, tc) = pair
         case rc {
           model.ScalarResult(model.ResultColumn(

@@ -1,6 +1,7 @@
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
+import gleam/result
 import gleam/string
 import sqlode/internal/codegen/common
 import sqlode/internal/model
@@ -46,35 +47,26 @@ pub fn render(
     |> list.filter(fn(s) { s != "" })
     |> string.join("\n\n")
 
-  let all_items = case queries {
-    [] -> "[]"
-    _ ->
-      queries
-      |> list.map(fn(query) { render_query_info_literal(query.base, engine) })
-      |> string.join(", ")
-      |> fn(items) { "[" <> items <> "]" }
-  }
+  let all_items =
+    queries
+    |> list.map(fn(query) { render_query_info_literal(query.base, engine) })
+    |> string.join(", ")
 
   let has_any_params = list.any(queries, fn(q) { !list.is_empty(q.params) })
 
-  let decoder_queries =
-    queries
-    |> list.filter(fn(q) { has_result_columns(q) })
+  let decoder_queries = list.filter(queries, common.has_result_columns)
 
-  let decoder_functions = case decoder_queries {
-    [] -> ""
-    _ ->
-      decoder_queries
-      |> list.map(render_decoder_function(
-        naming_ctx,
-        _,
-        engine,
-        table_matches,
-        emit_exact_table_names,
-        gleam.type_mapping,
-      ))
-      |> string.join("\n\n")
-  }
+  let decoder_functions =
+    decoder_queries
+    |> list.map(render_decoder_function(
+      naming_ctx,
+      _,
+      engine,
+      table_matches,
+      emit_exact_table_names,
+      gleam.type_mapping,
+    ))
+    |> string.join("\n\n")
 
   let has_decoders = !list.is_empty(decoder_queries)
   // `Option` appears only in the `prepare_*` signatures of nullable
@@ -91,13 +83,7 @@ pub fn render(
   // whenever any prepare-helper references a rich scalar, not only
   // when the file has row-returning decoders.
   let needs_models_for_rich_params =
-    {
-      gleam.type_mapping == model.StrongMapping
-      || gleam.type_mapping == model.RichMapping
-    }
-    && list.any(queries, fn(q) {
-      list.any(q.params, fn(p) { type_mapping.is_rich_type(p.scalar_type) })
-    })
+    common.params_need_rich_types(queries, gleam.type_mapping)
 
   // Module-qualified custom types referenced by `prepare_*` need
   // their own selective `import myapp/types.{type UserId}` line so
@@ -144,7 +130,7 @@ pub fn render(
       [
         "",
         "pub fn all() -> List(runtime.QueryInfo) {",
-        "  " <> all_items,
+        "  [" <> all_items <> "]",
         "}",
         "",
         query_functions,
@@ -274,7 +260,7 @@ fn render_prepare_function(
           <> " "
           <> p.field_name
           <> ": "
-          <> param_arg_type(p, type_mapping)
+          <> common.param_type(p, type_mapping)
         })
         |> string.join(", ")
       let constructor_args =
@@ -300,30 +286,6 @@ fn render_prepare_function(
   }
 }
 
-/// Render the Gleam type of a single parameter for a `prepare_*`
-/// argument position. Mirrors the type used in the `Params` record
-/// field: base type, optionally wrapped in `Option(…)` when the
-/// parameter is nullable or `List(…)` when it is a slice.
-fn param_arg_type(
-  param: model.QueryParam,
-  type_mapping: model.TypeMapping,
-) -> String {
-  let base = common.qualified_field_type(param.scalar_type, type_mapping)
-  case param.is_list {
-    True -> "List(" <> base <> ")"
-    False ->
-      case param.nullable {
-        True -> "Option(" <> base <> ")"
-        False -> base
-      }
-  }
-}
-
-fn has_result_columns(query: model.AnalyzedQuery) -> Bool {
-  model.is_result_command(query.base.command)
-  && !list.is_empty(query.result_columns)
-}
-
 fn render_decoder_function(
   naming_ctx: naming.NamingContext,
   query: model.AnalyzedQuery,
@@ -333,12 +295,9 @@ fn render_decoder_function(
   type_mapping_mode: model.TypeMapping,
 ) -> String {
   let type_name = naming.to_pascal_case(naming_ctx, query.base.name) <> "Row"
-  let constructor_name = case
+  let constructor_name =
     dict.get(table_matches, query.base.function_name)
-  {
-    Ok(table_type) -> table_type
-    Error(_) -> type_name
-  }
+    |> result.unwrap(type_name)
 
   let #(field_lines, constructor_fields) =
     common.render_row_decoder_body(

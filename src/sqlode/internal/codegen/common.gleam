@@ -58,7 +58,7 @@ fn render_enum_or_set_decoder(
 /// with `models.` — the bare names only work inside `models.gleam`
 /// where the types are declared. `ArrayType` recurses so arrays of
 /// enum / set / rich scalars stay qualified.
-pub fn qualified_field_type(
+fn qualified_field_type(
   scalar_type: model.ScalarType,
   type_mapping_mode: model.TypeMapping,
 ) -> String {
@@ -101,39 +101,69 @@ fn needs_models_prefix_for_rich_type(
   }
 }
 
-pub fn queries_have_enum_params(queries: List(model.AnalyzedQuery)) -> Bool {
-  list.any(queries, fn(query) {
-    list.any(query.params, fn(param) {
-      case param.scalar_type {
-        model.EnumType(_) | model.SetType(_) -> True
-        _ -> False
-      }
-    })
+/// The Gleam type of a parameter: `List(..)` for a slice, `Option(..)`
+/// when it is nullable.
+pub fn param_type(
+  param: model.QueryParam,
+  type_mapping: model.TypeMapping,
+) -> String {
+  let base = qualified_field_type(param.scalar_type, type_mapping)
+  case param.is_list, param.nullable {
+    True, _ -> "List(" <> base <> ")"
+    False, nullable -> option_type(base, nullable)
+  }
+}
+
+/// `gleam_type`, wrapped in `Option(..)` when the value is nullable.
+pub fn option_type(gleam_type: String, nullable: Bool) -> String {
+  case nullable {
+    True -> "Option(" <> gleam_type <> ")"
+    False -> gleam_type
+  }
+}
+
+/// Whether the query returns rows with at least one column.
+pub fn has_result_columns(query: model.AnalyzedQuery) -> Bool {
+  model.is_result_command(query.base.command)
+  && !list.is_empty(query.result_columns)
+}
+
+/// Whether any column the query returns, or any column of an embedded
+/// table, is nullable.
+pub fn has_nullable_result(query: model.AnalyzedQuery) -> Bool {
+  list.any(query.result_columns, fn(item) {
+    case item {
+      model.ScalarResult(column) -> column.nullable
+      model.EmbeddedResult(embedded) ->
+        list.any(embedded.columns, fn(column) { column.nullable })
+    }
   })
 }
 
+/// Whether a parameter of any query has a type that `rich` and `strong`
+/// mapping declare in `models.gleam`.
+pub fn params_need_rich_types(
+  queries: List(model.AnalyzedQuery),
+  type_mapping: model.TypeMapping,
+) -> Bool {
+  param_scalar_types(queries)
+  |> list.any(needs_models_prefix_for_rich_type(_, type_mapping))
+}
+
+pub fn queries_have_enum_params(queries: List(model.AnalyzedQuery)) -> Bool {
+  list.any(param_scalar_types(queries), is_enum_or_set)
+}
+
 pub fn queries_have_enums(queries: List(model.AnalyzedQuery)) -> Bool {
-  list.any(queries, fn(query) {
-    list.any(query.params, fn(param) {
-      case param.scalar_type {
-        model.EnumType(_) | model.SetType(_) -> True
-        _ -> False
-      }
-    })
-    || list.any(query.result_columns, fn(col) {
-      case col {
-        model.ScalarResult(model.ResultColumn(
-          scalar_type: model.EnumType(_),
-          ..,
-        ))
-        | model.ScalarResult(model.ResultColumn(
-            scalar_type: model.SetType(_),
-            ..,
-          )) -> True
-        _ -> False
-      }
-    })
-  })
+  queries_have_enum_params(queries)
+  || list.any(result_scalar_types(queries), is_enum_or_set)
+}
+
+fn is_enum_or_set(scalar_type: model.ScalarType) -> Bool {
+  case scalar_type {
+    model.EnumType(_) | model.SetType(_) -> True
+    _ -> False
+  }
 }
 
 /// Collect import statements for module-qualified custom types from scalar types.
