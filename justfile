@@ -78,7 +78,7 @@ integration-refresh:
   cd integration_test/warmup && gleam deps download
 
 # Mutation testing of every module, failing on survivors the baseline lacks.
-# Slow (about 880 mutants): CI runs it weekly.
+# Slow (about 780 mutants): CI runs it weekly.
 mutation workers="8":
   gleam run -m metamon/mutation -- run --workers {{workers}}
   gleam run -m metamon/mutation -- gate
