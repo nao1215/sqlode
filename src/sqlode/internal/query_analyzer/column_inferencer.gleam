@@ -865,8 +865,7 @@ pub fn extract_derived_tables_from_stmt(
 fn is_from_subquery(from_item: query_ir.FromItemEx) -> Bool {
   case from_item {
     query_ir.FromSubquery(..) -> True
-    query_ir.FromTable(..) | query_ir.FromValues(..) | query_ir.FromJoin(..) ->
-      False
+    _ -> False
   }
 }
 

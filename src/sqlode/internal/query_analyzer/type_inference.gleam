@@ -88,7 +88,7 @@ pub fn infer_expr_type(
     query_ir.Binary(op: op, left: left, right: right) ->
       infer_binary(scope, op, left, right)
     query_ir.Func(name:, args:, over:, ..) ->
-      infer_function(scope, name, args, option.is_some(over))
+      infer_function_body(scope, name, args, option.is_some(over))
     query_ir.Cast(target_type: target, expr: inner) ->
       infer_cast(scope, target, inner)
     query_ir.Case(scrutinee: _, branches: branches, else_: else_) ->
@@ -408,7 +408,7 @@ fn unify_fold(
 // Functions
 // ============================================================
 
-fn infer_function(
+fn infer_function_body(
   scope: Scope,
   name: String,
   args: List(query_ir.FuncArg),

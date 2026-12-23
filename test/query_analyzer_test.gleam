@@ -4133,3 +4133,42 @@ pub fn uppercase_left_join_alias_keeps_its_nullability_test() {
   )
   |> should.equal([#("title", model.StringType, True)])
 }
+
+/// `COLLATE` is not in the expression grammar, so these items are typed
+/// from their tokens instead of the parsed expression.
+pub fn function_types_without_a_parsed_expression_test() {
+  let sql =
+    "-- name: Q :many
+SELECT
+  sum(price) COLLATE nocase AS total,
+  lag(price) COLLATE nocase AS previous,
+  nullif(price, 0) COLLATE nocase AS nonzero,
+  coalesce(price, 0) COLLATE nocase AS known,
+  coalesce(lower(name), 'x') COLLATE nocase AS label,
+  abs(price) COLLATE nocase AS size,
+  id > 1 COLLATE nocase AS later
+FROM items;"
+  let schema =
+    "CREATE TABLE items (id INT NOT NULL, name TEXT, price FLOAT NOT NULL);"
+  let assert Ok(#(catalog, _)) =
+    schema_parser.parse_files([#("schema.sql", schema)], model.SQLite)
+  let naming_ctx = naming.new()
+  let assert Ok(queries) =
+    query_parser.parse_file("query.sql", model.SQLite, naming_ctx, sql)
+  let assert Ok([query]) =
+    query_analyzer.analyze_queries(model.SQLite, catalog, naming_ctx, queries)
+  query.result_columns
+  |> list.map(fn(item) {
+    let assert model.ScalarResult(column) = item
+    #(column.name, column.scalar_type, column.nullable)
+  })
+  |> should.equal([
+    #("total", model.FloatType, True),
+    #("previous", model.FloatType, True),
+    #("nonzero", model.FloatType, True),
+    #("known", model.FloatType, False),
+    #("label", model.StringType, False),
+    #("size", model.FloatType, False),
+    #("later", model.BoolType, False),
+  ])
+}
