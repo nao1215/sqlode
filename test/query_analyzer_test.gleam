@@ -4134,41 +4134,332 @@ pub fn uppercase_left_join_alias_keeps_its_nullability_test() {
   |> should.equal([#("title", model.StringType, True)])
 }
 
+const items_schema =
+  "CREATE TABLE items (id INT NOT NULL, name TEXT, label TEXT NOT NULL, price FLOAT NOT NULL, amount FLOAT, meta JSON NOT NULL);"
+
+/// The type and nullability of `SELECT <expression> FROM items`.
+fn expression_type(
+  engine: model.Engine,
+  expression: String,
+) -> Result(#(model.ScalarType, Bool), context.AnalysisError) {
+  let sql = "-- name: Q :many\nSELECT " <> expression <> " AS x FROM items;"
+  use queries <- result.map(analyze_with_schema(engine, items_schema, sql))
+  let assert [query] = queries
+  let assert [model.ScalarResult(column)] = query.result_columns
+  #(column.scalar_type, column.nullable)
+}
+
+fn assert_expression_types(
+  engine: model.Engine,
+  cases: List(#(String, model.ScalarType, Bool)),
+) -> Nil {
+  use #(expression, scalar_type, nullable) <- list.each(cases)
+  #(expression, expression_type(engine, expression))
+  |> should.equal(#(expression, Ok(#(scalar_type, nullable))))
+}
+
 /// `COLLATE` is not in the expression grammar, so these items are typed
 /// from their tokens instead of the parsed expression.
 pub fn function_types_without_a_parsed_expression_test() {
-  let sql =
-    "-- name: Q :many
-SELECT
-  sum(price) COLLATE nocase AS total,
-  lag(price) COLLATE nocase AS previous,
-  nullif(price, 0) COLLATE nocase AS nonzero,
-  coalesce(price, 0) COLLATE nocase AS known,
-  coalesce(lower(name), 'x') COLLATE nocase AS label,
-  abs(price) COLLATE nocase AS size,
-  id > 1 COLLATE nocase AS later
-FROM items;"
-  let schema =
-    "CREATE TABLE items (id INT NOT NULL, name TEXT, price FLOAT NOT NULL);"
-  let assert Ok(#(catalog, _)) =
-    schema_parser.parse_files([#("schema.sql", schema)], model.SQLite)
-  let naming_ctx = naming.new()
-  let assert Ok(queries) =
-    query_parser.parse_file("query.sql", model.SQLite, naming_ctx, sql)
+  assert_expression_types(model.SQLite, [
+    #("count(*) COLLATE nocase", model.IntType, False),
+    #("sum(price) COLLATE nocase", model.FloatType, True),
+    #("sum(1) COLLATE nocase", model.IntType, True),
+    #("avg(price) COLLATE nocase", model.FloatType, True),
+    #("rank() COLLATE nocase", model.IntType, False),
+    #("percent_rank() COLLATE nocase", model.FloatType, False),
+    #("lag(price) COLLATE nocase", model.FloatType, True),
+    #("nullif(price, 0) COLLATE nocase", model.FloatType, True),
+    #("coalesce(price, 0) COLLATE nocase", model.FloatType, False),
+    #("coalesce(lower(name), 'x') COLLATE nocase", model.StringType, False),
+    #("abs(price) COLLATE nocase", model.FloatType, False),
+    #("lower(name) COLLATE nocase", model.StringType, True),
+    #("lower('X') COLLATE nocase", model.StringType, False),
+    #("replace(label, 'a', 'b') COLLATE nocase", model.StringType, False),
+    #("cast(id AS TEXT) COLLATE nocase", model.StringType, True),
+    #("exists(SELECT 1) COLLATE nocase", model.BoolType, False),
+    #("localtimestamp", model.DateTimeType, False),
+  ])
+}
+
+pub fn operator_types_without_a_parsed_expression_test() {
+  assert_expression_types(model.SQLite, [
+    #("id > 1 COLLATE nocase", model.BoolType, False),
+    #("label || 'x' COLLATE nocase", model.StringType, False),
+    #("meta -> 'a' COLLATE nocase", model.JsonType, True),
+    #("meta ->> 'a' COLLATE nocase", model.StringType, True),
+    #("label LIKE 'a' COLLATE nocase", model.BoolType, False),
+    #("label IN ('a') COLLATE nocase", model.BoolType, False),
+    #("label IS NULL COLLATE nocase", model.BoolType, False),
+    #("label BETWEEN 'a' AND 'b' COLLATE nocase", model.BoolType, False),
+  ])
+  // No operator and no known function: the keyword alone says nothing.
+  expression_type(model.SQLite, "unknown_fn(price) COLLATE nocase")
+  |> should.be_error
+}
+
+/// An unknown function inside an argument keeps the parsed expression
+/// from being typed, while the first argument of `coalesce` types it.
+pub fn arithmetic_types_without_a_parsed_expression_test() {
+  assert_expression_types(model.SQLite, [
+    #("2 + coalesce(id, unknown_fn(1))", model.IntType, False),
+    #("1.5 + coalesce(id, unknown_fn(1))", model.FloatType, False),
+    #("1.5 - coalesce(id, unknown_fn(1))", model.FloatType, False),
+    #("1.5 * coalesce(id, unknown_fn(1))", model.FloatType, False),
+    #("1.5 / coalesce(id, unknown_fn(1))", model.FloatType, False),
+    #("amount + coalesce(id, unknown_fn(1))", model.FloatType, True),
+    #("(1.5 + id) * coalesce(id, unknown_fn(1))", model.FloatType, False),
+    #(
+      "id + (1 - 2) * coalesce(id, unknown_fn(1)) / 1.5",
+      model.FloatType,
+      False,
+    ),
+    #(
+      "CASE WHEN id = 1 THEN coalesce(price, unknown_fn(1)) ELSE 2 END",
+      model.FloatType,
+      False,
+    ),
+    #(
+      "CASE WHEN (id = 1) THEN coalesce(price, unknown_fn(1)) END",
+      model.FloatType,
+      True,
+    ),
+    #(
+      "CASE WHEN id = 1 THEN CASE WHEN id = 2 THEN 1 ELSE 2 END ELSE coalesce(id, unknown_fn(1)) END",
+      model.IntType,
+      False,
+    ),
+  ])
+}
+
+pub fn parsed_expression_types_test() {
+  assert_expression_types(model.PostgreSQL, [
+    #("ARRAY[1]", model.ArrayType(model.IntType), False),
+    #("random()", model.FloatType, False),
+    #("abs(unknown_fn(1))", model.FloatType, False),
+    #("unknown_fn(id) OVER (ORDER BY id)", model.IntType, False),
+    #("CASE WHEN id = 1 THEN 'a' ELSE 'b' END", model.StringType, False),
+    #("1e5", model.FloatType, False),
+    #("ifnull(amount, price)", model.FloatType, False),
+    #("ifnull(amount, NULL)", model.FloatType, True),
+    #("name || label", model.StringType, True),
+    #("label || label", model.StringType, False),
+    #("(SELECT 1)", model.IntType, True),
+  ])
+  expression_type(model.PostgreSQL, "CASE WHEN id = 1 THEN 'a' ELSE 1 END")
+  |> should.be_error
+}
+
+pub fn values_literals_keep_their_nullability_test() {
   let assert Ok([query]) =
-    query_analyzer.analyze_queries(model.SQLite, catalog, naming_ctx, queries)
+    analyze_with_schema(
+      model.PostgreSQL,
+      items_schema,
+      "-- name: Q :many
+SELECT * FROM (VALUES (1, -2, +1.5, 'a', TRUE, NULL)) AS v(a, b, c, d, e, f);",
+    )
   query.result_columns
   |> list.map(fn(item) {
     let assert model.ScalarResult(column) = item
-    #(column.name, column.scalar_type, column.nullable)
+    #(column.scalar_type, column.nullable)
   })
   |> should.equal([
-    #("total", model.FloatType, True),
-    #("previous", model.FloatType, True),
-    #("nonzero", model.FloatType, True),
-    #("known", model.FloatType, False),
-    #("label", model.StringType, False),
-    #("size", model.FloatType, False),
-    #("later", model.BoolType, False),
+    #(model.IntType, False),
+    #(model.IntType, False),
+    #(model.FloatType, False),
+    #(model.StringType, False),
+    #(model.BoolType, False),
+    #(model.StringType, True),
+  ])
+}
+
+/// The parentheses of the first branch must not hide the `UNION`.
+pub fn compound_mismatch_after_a_function_call_test() {
+  analyze_with_schema(
+    model.PostgreSQL,
+    items_schema,
+    "-- name: Q :many\nSELECT max(id) FROM items UNION SELECT 1, 2;",
+  )
+  |> should.equal(
+    Error(context.CompoundColumnCountMismatch(
+      query_name: "Q",
+      first_count: 1,
+      branch_count: 2,
+    )),
+  )
+}
+
+/// Only `sqlode.embed(...)` is the macro: another function of that name
+/// is an expression.
+pub fn embed_of_another_schema_is_not_the_macro_test() {
+  let error =
+    analyze_with_schema(
+      model.PostgreSQL,
+      items_schema,
+      "-- name: Q :many\nSELECT other.embed(id) FROM items;",
+    )
+  let assert Error(context.UnsupportedExpression(query_name: "Q", ..)) = error
+  Nil
+}
+
+pub fn upsert_operators_type_their_placeholder_test() {
+  use operator <- list.each(["+", "-", "*", "/", "%"])
+  param_types_in(model.PostgreSQL, "-- name: Q :exec
+INSERT INTO items (id, label, price, meta) VALUES (1, 'a', 1.5, '{}')
+ON CONFLICT (id) DO UPDATE SET price = items.price " <> operator <> " $1;")
+  |> should.equal([model.FloatType])
+}
+
+pub fn insert_select_like_types_its_placeholder_test() {
+  use operator <- list.each(["LIKE", "ILIKE", "=", "<"])
+  param_types_in(model.PostgreSQL, "-- name: Q :exec
+INSERT INTO items (label) SELECT name FROM items WHERE label " <> operator <> " $1;")
+  |> should.equal([model.StringType])
+}
+
+fn param_types_in(engine: model.Engine, sql: String) -> List(model.ScalarType) {
+  let assert Ok([query]) = analyze_with_schema(engine, items_schema, sql)
+  list.map(query.params, fn(param) { param.scalar_type })
+}
+
+// ------------------------------------------------------------
+// Flags of the parsed statement
+// ------------------------------------------------------------
+
+fn parse(sql: String) -> query_ir.Stmt {
+  lexer.tokenize(sql, model.PostgreSQL)
+  |> expr_parser.parse_stmt(model.PostgreSQL)
+}
+
+pub fn select_quantifier_is_parsed_test() {
+  use #(quantifier, expected) <- list.each([
+    #("", False),
+    #("ALL", False),
+    #("DISTINCT", True),
+    #("DISTINCT ON (id)", True),
+  ])
+  let assert query_ir.SelectStmt(core:, ..) =
+    parse("SELECT " <> quantifier <> " id FROM items")
+  core.distinct |> should.equal(expected)
+  core.select_items
+  |> should.equal([
+    query_ir.ExprItem(query_ir.ColumnRef(table: None, name: "id"), alias: None),
+  ])
+}
+
+pub fn recursive_with_marks_its_ctes_test() {
+  let recursive = fn(sql) {
+    let assert query_ir.SelectStmt(ctes:, ..) = parse(sql)
+    list.map(ctes, fn(cte) { cte.recursive })
+  }
+  recursive("WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b")
+  |> should.equal([False, False])
+  recursive("WITH RECURSIVE a AS (SELECT 1) SELECT * FROM a")
+  |> should.equal([True])
+}
+
+pub fn predicates_keep_their_negation_test() {
+  let negated = fn(predicate) {
+    let assert query_ir.SelectStmt(core:, ..) =
+      parse("SELECT id FROM items WHERE " <> predicate)
+    case core.where_ {
+      Some(query_ir.IsCheck(negated:, ..))
+      | Some(query_ir.InExpr(negated:, ..))
+      | Some(query_ir.Between(negated:, ..))
+      | Some(query_ir.LikeExpr(negated:, ..))
+      | Some(query_ir.Exists(negated:, ..)) -> Ok(negated)
+      other -> Error(other)
+    }
+  }
+  list.each(
+    [
+      #("name IS", " NULL"),
+      #("name IS", " TRUE"),
+      #("name IS", " FALSE"),
+      #("name IS", " UNKNOWN"),
+      #("name IS", " DISTINCT FROM label"),
+    ],
+    fn(predicate) {
+      negated(predicate.0 <> predicate.1) |> should.equal(Ok(False))
+      negated(predicate.0 <> " NOT" <> predicate.1) |> should.equal(Ok(True))
+    },
+  )
+  list.each(
+    ["IN (1, 2)", "BETWEEN 1 AND 2", "LIKE 'a'", "ILIKE 'a'"],
+    fn(predicate) {
+      negated("name " <> predicate) |> should.equal(Ok(False))
+      negated("name NOT " <> predicate) |> should.equal(Ok(True))
+    },
+  )
+  negated("EXISTS (SELECT 1)") |> should.equal(Ok(False))
+}
+
+pub fn order_keys_and_set_operators_are_parsed_test() {
+  let keys = fn(order) {
+    let assert query_ir.SelectStmt(core:, ..) =
+      parse("SELECT id FROM items ORDER BY " <> order)
+    list.map(core.order_by, fn(key) { #(key.descending, key.nulls) })
+  }
+  keys("id, id ASC, id DESC NULLS LAST, id NULLS FIRST")
+  |> should.equal([
+    #(False, None),
+    #(False, None),
+    #(True, Some(query_ir.NullsLast)),
+    #(False, Some(query_ir.NullsFirst)),
+  ])
+  use #(operator, kind, all) <- list.each([
+    #("UNION", query_ir.Union, False),
+    #("UNION ALL", query_ir.Union, True),
+    #("INTERSECT", query_ir.Intersect, False),
+    #("EXCEPT", query_ir.Except, False),
+  ])
+  let assert query_ir.SelectStmt(core:, ..) =
+    parse("SELECT 1 " <> operator <> " SELECT 2")
+  let assert Some(set_op) = core.set_op
+  #(set_op.kind, set_op.all) |> should.equal(#(kind, all))
+}
+
+pub fn joins_are_parsed_test() {
+  use #(join, kind, lateral) <- list.each([
+    #("JOIN b", query_ir.InnerJoin, False),
+    #("INNER JOIN b", query_ir.InnerJoin, False),
+    #("CROSS JOIN b", query_ir.CrossJoin, False),
+    #("LEFT JOIN b", query_ir.LeftJoin, False),
+    #("LEFT OUTER JOIN b", query_ir.LeftJoin, False),
+    #("RIGHT JOIN b", query_ir.RightJoin, False),
+    #("RIGHT OUTER JOIN b", query_ir.RightJoin, False),
+    #("FULL JOIN b", query_ir.FullJoin, False),
+    #("FULL OUTER JOIN b", query_ir.FullJoin, False),
+    #("JOIN LATERAL (SELECT 1) b", query_ir.InnerJoin, True),
+    #("LEFT JOIN LATERAL (SELECT 1) b", query_ir.LeftJoin, True),
+    #("LEFT OUTER JOIN LATERAL (SELECT 1) b", query_ir.LeftJoin, True),
+  ])
+  let assert query_ir.SelectStmt(core:, ..) = parse("SELECT 1 FROM a " <> join)
+  let assert [from] = core.from
+  let assert query_ir.FromJoin(kind: actual_kind, lateral: actual_lateral, ..) =
+    from
+  #(join, actual_kind, actual_lateral) |> should.equal(#(join, kind, lateral))
+}
+
+pub fn structure_tokens_reads_every_join_test() {
+  use qualifier <- list.each([
+    "", "INNER", "CROSS", "LEFT", "RIGHT", "FULL", "NATURAL", "LEFT OUTER",
+    "RIGHT OUTER", "FULL OUTER", "NATURAL INNER", "NATURAL CROSS",
+    "NATURAL LEFT", "NATURAL RIGHT", "NATURAL FULL", "NATURAL LEFT OUTER",
+  ])
+  let joins = fn(rest) {
+    let assert query_ir.SelectStatement(joins:, ..) =
+      token_utils.structure_tokens(lexer.tokenize(
+        "SELECT 1 FROM a " <> qualifier <> " JOIN b" <> rest,
+        model.PostgreSQL,
+      ))
+    joins
+  }
+  joins(" ON a.id = b.id WHERE a.id = 1")
+  |> should.equal([query_ir.JoinClause(table_name: "b", alias: None)])
+  joins(" x ON a.id = x.id JOIN c ON c.id = x.id")
+  |> should.equal([
+    query_ir.JoinClause(table_name: "b", alias: Some("x")),
+    query_ir.JoinClause(table_name: "c", alias: None),
   ])
 }

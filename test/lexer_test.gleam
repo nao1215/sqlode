@@ -917,3 +917,12 @@ pub fn postgresql_question_mark_after_an_operand_is_an_operator_test() {
   lexer.tokenize("id = ?", model.PostgreSQL)
   |> should.equal([Ident("id"), Operator("="), Placeholder("?")])
 }
+
+pub fn tokenize_hex_literal_keeps_every_digit_test() {
+  lexer.tokenize("0x09afAF, 0X1", model.SQLite)
+  |> should.equal([
+    lexer.NumberLit("0x09afAF"),
+    lexer.Comma,
+    lexer.NumberLit("0X1"),
+  ])
+}
