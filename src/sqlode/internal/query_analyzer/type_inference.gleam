@@ -87,7 +87,8 @@ pub fn infer_expr_type(
     query_ir.Unary(op: op, arg: arg) -> infer_unary(scope, op, arg)
     query_ir.Binary(op: op, left: left, right: right) ->
       infer_binary(scope, op, left, right)
-    query_ir.Func(..) as f -> infer_function(scope, f)
+    query_ir.Func(name:, args:, over:, ..) ->
+      infer_function_body(scope, name, args, option.is_some(over))
     query_ir.Cast(target_type: target, expr: inner) ->
       infer_cast(scope, target, inner)
     query_ir.Case(scrutinee: _, branches: branches, else_: else_) ->
@@ -397,11 +398,7 @@ fn unify_fold(
     [InferredType(scalar: t, nullable: n), ..rest] -> {
       case merge_numeric(acc_type, t) {
         Ok(merged) -> unify_fold(rest, merged, acc_nullable || n)
-        Error(_) ->
-          case acc_type == t {
-            True -> unify_fold(rest, acc_type, acc_nullable || n)
-            False -> Error(Nil)
-          }
+        Error(Nil) -> Error(Nil)
       }
     }
   }
@@ -410,26 +407,6 @@ fn unify_fold(
 // ============================================================
 // Functions
 // ============================================================
-
-fn infer_function(
-  scope: Scope,
-  f: query_ir.Expr,
-) -> Result(InferredType, AnalysisError) {
-  case f {
-    query_ir.Func(name: name, args: args, over: over, ..) -> {
-      let window = case over {
-        Some(_) -> True
-        None -> False
-      }
-      infer_function_body(scope, name, args, window)
-    }
-    _ ->
-      Error(UnsupportedExpression(
-        query_name: scope.query_name,
-        expression: "internal: infer_function called with non-Func",
-      ))
-  }
-}
 
 fn infer_function_body(
   scope: Scope,
@@ -441,7 +418,7 @@ fn infer_function_body(
     "interval", _ -> ok(model.TimeType, False)
     _, FnCount -> ok(model.IntType, False)
     _, FnAggregateInner | _, FnGreatestLeast ->
-      infer_aggregate_from_first(scope, args, True)
+      infer_first_arg(scope, args, True)
     _, FnAvg -> ok(model.FloatType, True)
     _, FnWindowInt -> ok(model.IntType, False)
     _, FnWindowFloat -> ok(model.FloatType, False)
@@ -654,14 +631,6 @@ fn infer_window_first(
         expression: "window function with no arguments",
       ))
   }
-}
-
-fn infer_aggregate_from_first(
-  scope: Scope,
-  args: List(query_ir.FuncArg),
-  nullable: Bool,
-) -> Result(InferredType, AnalysisError) {
-  infer_first_arg(scope, args, nullable)
 }
 
 fn infer_coalesce(

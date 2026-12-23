@@ -1,5 +1,6 @@
 import gleam/dict.{type Dict}
 import gleam/list
+import gleam/result
 import gleam/string
 import sqlode/internal/codegen/builder
 import sqlode/internal/codegen/common
@@ -16,9 +17,11 @@ type AdapterConfig {
     decoder_function: fn(model.ScalarType) -> String,
     /// Lines that prepare `q` and run it with the given decoder.
     render_query_call: fn(String, List(model.QueryParam)) -> List(String),
-    render_one_result: fn() -> List(String),
-    render_many_result: fn() -> List(String),
-    render_exec_rows_result: fn() -> List(String),
+    /// Lines that turn the result of the call into what a `:one`,
+    /// `:many` or `:execrows` function returns.
+    one_result: List(String),
+    many_result: List(String),
+    exec_rows_result: List(String),
     render_exec_last_id: fn(List(model.QueryParam)) -> List(String),
     /// Gleam source text for a `value_to_<driver>` helper that converts
     /// a `runtime.Value` into this driver's parameter type. Emitted
@@ -53,32 +56,12 @@ pub fn render(
   queries: List(model.AnalyzedQuery),
   table_matches: Dict(String, String),
 ) -> String {
-  case block.engine {
-    model.PostgreSQL ->
-      render_adapter(
-        naming_ctx,
-        block,
-        queries,
-        table_matches,
-        pog_adapter_config(),
-      )
-    model.SQLite ->
-      render_adapter(
-        naming_ctx,
-        block,
-        queries,
-        table_matches,
-        sqlight_adapter_config(),
-      )
-    model.MySQL ->
-      render_adapter(
-        naming_ctx,
-        block,
-        queries,
-        table_matches,
-        shork_adapter_config(),
-      )
+  let config = case block.engine {
+    model.PostgreSQL -> pog_adapter_config()
+    model.SQLite -> sqlight_adapter_config()
+    model.MySQL -> shork_adapter_config()
   }
+  render_adapter(naming_ctx, block, queries, table_matches, config)
 }
 
 // ============================================================
@@ -91,11 +74,13 @@ fn pog_adapter_config() -> AdapterConfig {
     connection_type: "pog.Connection",
     error_type: "pog.QueryError",
     decoder_function: pog_decoder,
-    render_query_call: render_pog_query_call,
-    render_one_result: render_pog_one_result,
-    render_many_result: render_pog_many_result,
-    render_exec_rows_result: render_pog_exec_rows_result,
-    render_exec_last_id: render_pog_exec_last_id,
+    render_query_call: fn(decoder, params) {
+      render_piped_query_call("pog", decoder, params)
+    },
+    one_result: render_first_as_option("returned", "returned.rows"),
+    many_result: ["  |> result.map(fn(returned) { returned.rows })"],
+    exec_rows_result: ["  |> result.map(fn(returned) { returned.count })"],
+    render_exec_last_id: render_piped_exec_last_id("pog", _),
     value_to_driver_helper: pog_value_to_driver_helper(),
     exec_rows_decoder: "decode.success(Nil)",
   )
@@ -143,9 +128,9 @@ fn sqlight_adapter_config() -> AdapterConfig {
     error_type: "sqlight.Error",
     decoder_function: type_mapping.scalar_type_to_decoder(model.SQLite, _),
     render_query_call: render_sqlight_query_call,
-    render_one_result: render_sqlight_one_result,
-    render_many_result: render_sqlight_many_result,
-    render_exec_rows_result: render_sqlight_exec_rows_result,
+    one_result: render_first_as_option("rows", "rows"),
+    many_result: [],
+    exec_rows_result: render_sqlight_exec_rows_result(),
     render_exec_last_id: render_sqlight_exec_last_id,
     value_to_driver_helper: sqlight_value_to_driver_helper(),
     exec_rows_decoder: "decode.success(Nil)",
@@ -186,11 +171,13 @@ fn shork_adapter_config() -> AdapterConfig {
     connection_type: "shork.Connection",
     error_type: "shork.QueryError",
     decoder_function: type_mapping.scalar_type_to_decoder(model.MySQL, _),
-    render_query_call: render_shork_query_call,
-    render_one_result: render_shork_one_result,
-    render_many_result: render_shork_many_result,
-    render_exec_rows_result: render_shork_exec_rows_result,
-    render_exec_last_id: render_shork_exec_last_id,
+    render_query_call: fn(decoder, params) {
+      render_piped_query_call("shork", decoder, params)
+    },
+    one_result: render_first_as_option("returned", "returned.rows"),
+    many_result: ["  |> result.map(fn(returned) { returned.rows })"],
+    exec_rows_result: render_shork_exec_rows_result(),
+    render_exec_last_id: render_piped_exec_last_id("shork", _),
     value_to_driver_helper: shork_value_to_driver_helper(),
     // Pull the `affected_rows` field (column 1) out of shork's
     // synthetic INSERT/UPDATE/DELETE row. The exec_rows result path
@@ -251,11 +238,7 @@ fn render_adapter(
   let model.GleamOutput(out:, ..) = gleam
   let module_path = common.out_to_module_path(out)
 
-  let has_results =
-    list.any(queries, fn(query) {
-      model.is_result_command(query.base.command)
-      && !list.is_empty(query.result_columns)
-    })
+  let has_results = list.any(queries, common.has_result_columns)
 
   let has_params = list.any(queries, fn(q) { !list.is_empty(q.params) })
 
@@ -332,10 +315,8 @@ fn render_adapter_function(
   let assert Ok(command) = model.generated_command(query.base.command)
     as "generate rejects unsupported annotations before codegen"
   let #(return_type, body) = case command {
-    runtime.One ->
-      render_row_body(ctx, query, "Option", config.render_one_result())
-    runtime.Many ->
-      render_row_body(ctx, query, "List", config.render_many_result())
+    runtime.One -> render_row_body(ctx, query, "Option", config.one_result)
+    runtime.Many -> render_row_body(ctx, query, "List", config.many_result)
     runtime.Exec | runtime.ExecResult -> #(
       "Nil",
       list.append(
@@ -347,7 +328,7 @@ fn render_adapter_function(
       "Int",
       list.append(
         config.render_query_call(config.exec_rows_decoder, query.params),
-        config.render_exec_rows_result(),
+        config.exec_rows_result,
       ),
     )
     runtime.ExecLastId -> #("Int", config.render_exec_last_id(query.params))
@@ -384,12 +365,9 @@ fn render_row_body(
 ) -> #(String, List(String)) {
   let type_name =
     naming.to_pascal_case(ctx.naming_ctx, query.base.name) <> "Row"
-  let constructor_name = case
+  let constructor_name =
     dict.get(ctx.table_matches, query.base.function_name)
-  {
-    Ok(table_type) -> table_type
-    Error(_) -> type_name
-  }
+    |> result.unwrap(type_name)
   let decoder = render_decoder(ctx, query, constructor_name)
   #(
     return_type_wrapper <> "(models." <> type_name <> ")",
@@ -449,28 +427,48 @@ fn render_decoder(
 }
 
 // ============================================================
-// pog-specific rendering
+// pog and shork rendering
 // ============================================================
 
-fn render_pog_query_call(
+/// pog and shork build a query, add the decoder with `returning` and
+/// run it with `execute`.
+fn render_piped_query_call(
+  driver: String,
   decoder: String,
   params: List(model.QueryParam),
 ) -> List(String) {
-  list.flatten([
-    render_prepare_lines("pog", "value_to_pog", params),
-    ["  |> pog.returning(" <> decoder <> ")", "  |> pog.execute(db)"],
+  list.append(render_prepare_lines(driver, params), [
+    "  |> " <> driver <> ".returning(" <> decoder <> ")",
+    "  |> " <> driver <> ".execute(db)",
   ])
 }
 
-/// Shared prepare-and-fold block used by every pog/sqlight query
-/// function. Emits one of two shapes depending on whether the query
+/// `:execlastid` reads the first column of the first row: the column
+/// the query returns with pog, and `last_insert_id` of the synthetic
+/// INSERT row (see below) with shork. The rows decode as positional
+/// arrays, so decoding the row itself as an integer would fail.
+fn render_piped_exec_last_id(
+  driver: String,
+  params: List(model.QueryParam),
+) -> List(String) {
+  let first_column =
+    "{
+    use id <- decode.field(0, decode.int)
+    decode.success(id)
+  }"
+  list.append(
+    render_piped_query_call(driver, first_column, params),
+    render_first_or_zero("returned", "returned.rows"),
+  )
+}
+
+/// Prepare-and-fold block used by every pog and shork query function. Emits one of two shapes depending on whether the query
 /// takes parameters: when it does, unpack `runtime.prepare(q, p)` and
 /// fold the returned values into `<driver>.query(sql)` through
 /// `value_to_<driver>`. When it does not, call `prepare(q, Nil)` and
 /// skip the fold entirely.
 fn render_prepare_lines(
   driver: String,
-  value_to_driver: String,
   params: List(model.QueryParam),
 ) -> List(String) {
   case list.is_empty(params) {
@@ -483,43 +481,12 @@ fn render_prepare_lines(
       "  let query = " <> driver <> ".query(sql)",
       "  let query = list.fold(values, query, fn(acc, v) { "
         <> driver
-        <> ".parameter(acc, "
-        <> value_to_driver
+        <> ".parameter(acc, value_to_"
+        <> driver
         <> "(v)) })",
       "  query",
     ]
   }
-}
-
-fn render_pog_one_result() -> List(String) {
-  render_one_result_with("returned", "returned.rows")
-}
-
-fn render_pog_many_result() -> List(String) {
-  ["  |> result.map(fn(returned) { returned.rows })"]
-}
-
-fn render_pog_exec_rows_result() -> List(String) {
-  ["  |> result.map(fn(returned) { returned.count })"]
-}
-
-fn render_pog_exec_last_id(params: List(model.QueryParam)) -> List(String) {
-  // pog rows decode as positional arrays by default. Decoding
-  // `decode.int` directly at the row level tries to interpret the
-  // whole row as an integer and fails with UnexpectedResultType; we
-  // decode the first column instead.
-  let result_lines = [
-    "  |> pog.returning({",
-    "    use id <- decode.field(0, decode.int)",
-    "    decode.success(id)",
-    "  })",
-    "  |> pog.execute(db)",
-    ..render_first_or_default("returned", "returned.rows", "0")
-  ]
-  list.flatten([
-    render_prepare_lines("pog", "value_to_pog", params),
-    result_lines,
-  ])
 }
 
 // ============================================================
@@ -555,14 +522,6 @@ fn sqlight_prepare_lines(params: List(model.QueryParam)) -> #(String, String) {
   }
 }
 
-fn render_sqlight_one_result() -> List(String) {
-  render_one_result_with("rows", "rows")
-}
-
-fn render_sqlight_many_result() -> List(String) {
-  []
-}
-
 fn render_sqlight_exec_rows_result() -> List(String) {
   list.flatten([
     [
@@ -575,7 +534,7 @@ fn render_sqlight_exec_rows_result() -> List(String) {
       "    )",
       "  })",
     ],
-    render_first_or_default("rows", "rows", "0"),
+    render_first_or_zero("rows", "rows"),
   ])
 }
 
@@ -599,7 +558,7 @@ fn render_sqlight_exec_last_id(params: List(model.QueryParam)) -> List(String) {
       "    )",
       "  })",
     ],
-    render_first_or_default("rows", "rows", "0"),
+    render_first_or_zero("rows", "rows"),
   ])
 }
 
@@ -616,24 +575,6 @@ fn render_sqlight_exec_last_id(params: List(model.QueryParam)) -> List(String) {
 // row instead of issuing a follow-up `SELECT ROW_COUNT()` /
 // `SELECT LAST_INSERT_ID()`.
 
-fn render_shork_query_call(
-  decoder: String,
-  params: List(model.QueryParam),
-) -> List(String) {
-  list.flatten([
-    render_prepare_lines("shork", "value_to_shork", params),
-    ["  |> shork.returning(" <> decoder <> ")", "  |> shork.execute(db)"],
-  ])
-}
-
-fn render_shork_one_result() -> List(String) {
-  render_one_result_with("returned", "returned.rows")
-}
-
-fn render_shork_many_result() -> List(String) {
-  ["  |> result.map(fn(returned) { returned.rows })"]
-}
-
 /// `:execrows` — shork's synthetic INSERT/UPDATE/DELETE row has
 /// `affected_rows` in column index 1.
 fn render_shork_exec_rows_result() -> List(String) {
@@ -647,27 +588,11 @@ fn render_shork_exec_rows_result() -> List(String) {
   ]
 }
 
-/// `:execlastid` — shork's synthetic INSERT row has
-/// `last_insert_id` in column index 0. No follow-up SELECT needed.
-fn render_shork_exec_last_id(params: List(model.QueryParam)) -> List(String) {
-  list.flatten([
-    render_prepare_lines("shork", "value_to_shork", params),
-    [
-      "  |> shork.returning({",
-      "    use id <- decode.field(0, decode.int)",
-      "    decode.success(id)",
-      "  })",
-      "  |> shork.execute(db)",
-    ],
-    render_first_or_default("returned", "returned.rows", "0"),
-  ])
-}
-
 // ============================================================
 // Shared helpers
 // ============================================================
 
-fn render_one_result_with(param: String, rows_expr: String) -> List(String) {
+fn render_first_as_option(param: String, rows_expr: String) -> List(String) {
   [
     "  |> result.map(fn(" <> param <> ") {",
     "    case " <> rows_expr <> " {",
@@ -678,16 +603,12 @@ fn render_one_result_with(param: String, rows_expr: String) -> List(String) {
   ]
 }
 
-fn render_first_or_default(
-  param: String,
-  rows_expr: String,
-  default: String,
-) -> List(String) {
+fn render_first_or_zero(param: String, rows_expr: String) -> List(String) {
   [
     "  |> result.map(fn(" <> param <> ") {",
     "    case " <> rows_expr <> " {",
     "      [id, ..] -> id",
-    "      [] -> " <> default,
+    "      [] -> 0",
     "    }",
     "  })",
   ]
@@ -704,43 +625,20 @@ fn render_first_or_default(
 /// warnings under `warnings_as_errors`, which downstream users
 /// cannot fix because the file is `// DO NOT EDIT`.
 fn adapter_option_import(queries: List(model.AnalyzedQuery)) -> List(String) {
-  let needs_type = adapter_needs_option_type(queries)
-  let needs_constructors = adapter_needs_option_constructors(queries)
-  case needs_type, needs_constructors {
+  let needs_constructors =
+    list.any(queries, adapter_query_uses_option_constructors)
+  case needs_constructors, adapter_needs_option_type(queries) {
+    True, _ -> ["import gleam/option.{type Option, None, Some}"]
+    False, True -> ["import gleam/option.{type Option}"]
     False, False -> []
-    True, True -> ["import gleam/option.{type Option, None, Some}"]
-    True, False -> ["import gleam/option.{type Option}"]
-    // Unreachable today: `adapter_needs_option_type` short-circuits
-    // to True whenever `adapter_query_uses_option_constructors`
-    // does. Kept as a defensive guard so a future refactor that
-    // decouples the two predicates still emits a buildable import.
-    False, True -> ["import gleam/option.{None, Some}"]
   }
 }
 
 fn adapter_needs_option_type(queries: List(model.AnalyzedQuery)) -> Bool {
   list.any(queries, fn(query) {
-    let has_nullable_params =
-      list.any(query.params, fn(param) { param.nullable })
-    let has_nullable_results =
-      list.any(query.result_columns, fn(col) {
-        case col {
-          model.ScalarResult(model.ResultColumn(nullable: True, ..)) -> True
-          model.ScalarResult(..) -> False
-          model.EmbeddedResult(model.EmbeddedColumn(columns:, ..)) ->
-            list.any(columns, fn(c) { c.nullable })
-        }
-      })
-    has_nullable_params
-    || has_nullable_results
-    || adapter_query_uses_option_constructors(query)
+    common.has_nullable_result(query)
+    || list.any(query.params, fn(param) { param.nullable })
   })
-}
-
-fn adapter_needs_option_constructors(
-  queries: List(model.AnalyzedQuery),
-) -> Bool {
-  list.any(queries, adapter_query_uses_option_constructors)
 }
 
 fn adapter_query_uses_option_constructors(query: model.AnalyzedQuery) -> Bool {

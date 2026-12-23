@@ -39,129 +39,108 @@ pub fn parse_files(
   entries: List(#(String, String)),
   engine: model.Engine,
 ) -> Result(#(model.Catalog, List(SchemaWarning)), ParseError) {
-  entries
-  |> list.try_fold(
-    ParsedSchema(tables: [], enums: [], warnings: []),
-    fn(acc, entry) {
+  let empty = ParsedSchema(tables: [], enums: [], warnings: [])
+  use schema <- result.map(
+    list.try_fold(entries, empty, fn(schema, entry) {
       let #(path, content) = entry
-      use parsed <- result.try(parse_content(
-        path,
-        content,
-        acc.tables,
-        acc.enums,
-        engine,
-      ))
-      Ok(ParsedSchema(
-        tables: parsed.tables,
-        enums: parsed.enums,
-        warnings: list.append(acc.warnings, parsed.warnings),
-      ))
-    },
+      parse_content(path, content, schema, engine)
+    }),
   )
-  |> result.map(fn(schema) {
-    #(
-      model.Catalog(tables: schema.tables, enums: schema.enums),
-      schema.warnings,
-    )
-  })
+  #(model.Catalog(tables: schema.tables, enums: schema.enums), schema.warnings)
 }
 
-/// Parse a single schema file. Accepts the catalog accumulated from
-/// previously-parsed files so migration-history fixtures that split
+/// Parse a single schema file on top of the schema accumulated from
+/// previously-parsed files, so migration-history fixtures that split
 /// CREATE TABLE and later ALTER statements across files can still
 /// apply the ALTERs against the real table list.
 fn parse_content(
   path: String,
   content: String,
-  existing_tables: List(model.Table),
-  known_enums: List(model.EnumDef),
+  schema: ParsedSchema,
   engine: model.Engine,
 ) -> Result(ParsedSchema, ParseError) {
   let tokens = lexer.tokenize(content, engine)
   let statements = split_token_statements(tokens, [], [])
 
-  let enums =
-    statements
-    |> list.filter_map(fn(stmt_tokens) {
-      case is_create_enum_tokens(stmt_tokens) {
-        True -> parse_create_enum_from_tokens(stmt_tokens)
-        False -> Error(Nil)
-      }
-    })
-
-  let all_enums = list.append(known_enums, enums)
+  let enums = list.filter_map(statements, parse_create_enum_from_tokens)
 
   // Seed the fold with tables from earlier files in reverse, matching
   // the newest-first convention used inside the fold; the final
   // `list.reverse` restores declaration order.
-  let initial_tables = list.reverse(existing_tables)
-
-  use #(tables, final_enums, warnings) <- result.try(
-    statements
-    |> list.try_fold(#(initial_tables, all_enums, []), fn(acc, stmt_tokens) {
-      let #(tables, current_enums, warnings) = acc
-      case is_create_view_tokens(stmt_tokens) {
-        True -> {
-          let #(maybe_table, view_warnings) =
-            parse_create_view_from_tokens(stmt_tokens, list.reverse(tables))
-          let new_warnings = list.append(warnings, view_warnings)
-          Ok(case maybe_table {
-            Some(table) -> #([table, ..tables], current_enums, new_warnings)
-            None -> #(tables, current_enums, new_warnings)
-          })
-        }
-        False ->
-          case is_alter_table_add_column_tokens(stmt_tokens) {
-            True -> {
-              use #(new_tables, added_enums) <- result.try(
-                apply_alter_table_add_column(
-                  path,
-                  stmt_tokens,
-                  current_enums,
-                  tables,
-                  engine,
-                ),
-              )
-              Ok(#(
-                new_tables,
-                list.append(current_enums, added_enums),
-                warnings,
-              ))
-            }
-            False -> {
-              use stmt_result <- result.try(parse_statement_tokens(
-                path,
-                stmt_tokens,
-                current_enums,
-                engine,
-              ))
-              case stmt_result {
-                CreateTableResult(table:, new_enums:) ->
-                  Ok(#(
-                    [table, ..tables],
-                    list.append(current_enums, new_enums),
-                    warnings,
-                  ))
-                DDLApplied(action:) -> {
-                  use #(new_tables, new_enums) <- result.try(apply_ddl_action(
-                    action,
-                    path,
-                    tables,
-                    current_enums,
-                    engine,
-                  ))
-                  Ok(#(new_tables, new_enums, warnings))
-                }
-                Ignored -> Ok(#(tables, current_enums, warnings))
-              }
-            }
-          }
-      }
-    })
-    |> result.map(fn(triple) { #(list.reverse(triple.0), triple.1, triple.2) }),
+  let initial =
+    ParsedSchema(
+      ..schema,
+      tables: list.reverse(schema.tables),
+      enums: list.append(schema.enums, enums),
+    )
+  use schema <- result.map(
+    list.try_fold(statements, initial, fn(schema, stmt_tokens) {
+      apply_statement(path, schema, stmt_tokens, engine)
+    }),
   )
+  ParsedSchema(..schema, tables: list.reverse(schema.tables))
+}
 
-  Ok(ParsedSchema(tables:, enums: final_enums, warnings:))
+/// Apply one statement to the schema read so far, whose tables are
+/// newest first.
+fn apply_statement(
+  path: String,
+  schema: ParsedSchema,
+  tokens: List(lexer.Token),
+  engine: model.Engine,
+) -> Result(ParsedSchema, ParseError) {
+  let ParsedSchema(tables:, enums:, warnings:) = schema
+  case is_create_view_tokens(tokens), is_alter_table_add_column_tokens(tokens) {
+    True, _ -> {
+      let #(view, view_warnings) =
+        parse_create_view_from_tokens(tokens, list.reverse(tables))
+      let tables = case view {
+        Some(table) -> [table, ..tables]
+        None -> tables
+      }
+      let warnings = list.append(warnings, view_warnings)
+      Ok(ParsedSchema(..schema, tables:, warnings:))
+    }
+    False, True -> {
+      use #(tables, added_enums) <- result.map(apply_alter_table_add_column(
+        path,
+        tokens,
+        enums,
+        tables,
+        engine,
+      ))
+      ParsedSchema(..schema, tables:, enums: list.append(enums, added_enums))
+    }
+    False, False -> {
+      use statement <- result.try(parse_statement_tokens(
+        path,
+        tokens,
+        enums,
+        engine,
+      ))
+      case statement {
+        CreateTableResult(table:, new_enums:) ->
+          Ok(
+            ParsedSchema(
+              ..schema,
+              tables: [table, ..tables],
+              enums: list.append(enums, new_enums),
+            ),
+          )
+        DDLApplied(action:) -> {
+          use #(tables, enums) <- result.map(apply_ddl_action(
+            action,
+            path,
+            tables,
+            enums,
+            engine,
+          ))
+          ParsedSchema(..schema, tables:, enums:)
+        }
+        Ignored -> Ok(schema)
+      }
+    }
+  }
 }
 
 // --- Lexer-based helpers ---
@@ -187,28 +166,14 @@ fn split_token_statements(
   }
 }
 
-/// Check if a token list represents a CREATE TYPE ... AS ENUM statement.
+/// Parse a `CREATE TYPE name AS ENUM (...)` statement; any other
+/// statement is an `Error(Nil)`.
 /// `type` arrives as `Ident(_)` (case-preserving) because the lexer no
 /// longer treats `type` as a keyword — `type` is a common
 /// column name and reserving it tripped legitimate SELECT queries.
 /// The case-insensitive guard is needed because `Ident` preserves the
 /// original spelling, unlike `Keyword` which the lexer normalises to
 /// lowercase.
-fn is_create_enum_tokens(tokens: List(lexer.Token)) -> Bool {
-  case tokens {
-    [
-      lexer.Keyword("create"),
-      lexer.Ident(t),
-      _,
-      lexer.Keyword("as"),
-      lexer.Keyword("enum"),
-      ..
-    ] -> string.lowercase(t) == "type"
-    _ -> False
-  }
-}
-
-/// Parse a CREATE TYPE name AS ENUM (...) from tokens, handling escaped quotes correctly.
 fn parse_create_enum_from_tokens(
   tokens: List(lexer.Token),
 ) -> Result(model.EnumDef, Nil) {
@@ -223,8 +188,7 @@ fn parse_create_enum_from_tokens(
     ] -> {
       use <- bool.guard(string.lowercase(t) != "type", Error(Nil))
       let name = case name_token {
-        lexer.Ident(n) -> string.lowercase(n)
-        lexer.QuotedIdent(n) -> string.lowercase(n)
+        lexer.Ident(n) | lexer.QuotedIdent(n) -> string.lowercase(n)
         _ -> ""
       }
       let values = extract_enum_values(rest, [])
@@ -249,14 +213,14 @@ fn extract_enum_values(
 
 fn is_create_view_tokens(tokens: List(lexer.Token)) -> Bool {
   case tokens {
-    [
-      lexer.Keyword("create"),
-      lexer.Keyword("or"),
-      lexer.Keyword("replace"),
-      lexer.Keyword("view"),
-      ..
-    ] -> True
-    [lexer.Keyword("create"), lexer.Keyword("view"), ..] -> True
+    [lexer.Keyword("create"), lexer.Keyword("view"), ..]
+    | [
+        lexer.Keyword("create"),
+        lexer.Keyword("or"),
+        lexer.Keyword("replace"),
+        lexer.Keyword("view"),
+        ..
+      ] -> True
     _ -> False
   }
 }
@@ -269,15 +233,11 @@ fn parse_create_view_from_tokens(
     None -> #(None, [])
     Some(#(view_name, after_name)) -> {
       let after_as = skip_to_keyword(after_name, "as")
-      case extract_after_select_result(after_as) {
-        None -> #(None, [])
-        Some(after_select) -> {
-          let #(select_tokens, from_tokens) = split_at_from(after_select, 0, [])
-          let source_tables =
-            token_utils.extract_table_names([
-              lexer.Keyword("from"),
-              ..from_tokens
-            ])
+      case after_as {
+        [lexer.Keyword("select"), ..after_select] if after_select != [] -> {
+          let #(select_tokens, from_tokens) =
+            token_utils.collect_until_keyword(after_select, ["from"])
+          let source_tables = token_utils.extract_table_names(from_tokens)
 
           let #(columns, warnings) = case select_tokens {
             [lexer.Star] -> #(
@@ -297,6 +257,7 @@ fn parse_create_view_from_tokens(
             _ -> #(Some(model.Table(name: view_name, columns:)), warnings)
           }
         }
+        _ -> #(None, [])
       }
     }
   }
@@ -306,32 +267,19 @@ fn extract_view_name_result(
   tokens: List(lexer.Token),
 ) -> Option(#(String, List(lexer.Token))) {
   let remaining = case tokens {
-    [
-      lexer.Keyword("create"),
-      lexer.Keyword("or"),
-      lexer.Keyword("replace"),
-      lexer.Keyword("view"),
-      ..rest
-    ] -> rest
-    [lexer.Keyword("create"), lexer.Keyword("view"), ..rest] -> rest
+    [lexer.Keyword("create"), lexer.Keyword("view"), ..rest]
+    | [
+        lexer.Keyword("create"),
+        lexer.Keyword("or"),
+        lexer.Keyword("replace"),
+        lexer.Keyword("view"),
+        ..rest
+      ] -> rest
     _ -> []
   }
   case remaining {
-    [lexer.Ident(n), ..rest] -> Some(#(string.lowercase(n), rest))
-    [lexer.QuotedIdent(n), ..rest] -> Some(#(string.lowercase(n), rest))
-    _ -> None
-  }
-}
-
-fn extract_after_select_result(
-  tokens: List(lexer.Token),
-) -> Option(List(lexer.Token)) {
-  case tokens {
-    [lexer.Keyword("select"), ..rest] ->
-      case rest {
-        [] -> None
-        _ -> Some(rest)
-      }
+    [lexer.Ident(n), ..rest] | [lexer.QuotedIdent(n), ..rest] ->
+      Some(#(string.lowercase(n), rest))
     _ -> None
   }
 }
@@ -381,48 +329,18 @@ fn skip_to_keyword(
   }
 }
 
-fn split_at_from(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  case tokens {
-    [] -> #(list.reverse(acc), [])
-    [lexer.LParen, ..rest] ->
-      split_at_from(rest, depth + 1, [lexer.LParen, ..acc])
-    [lexer.RParen, ..rest] ->
-      split_at_from(rest, depth - 1, [lexer.RParen, ..acc])
-    [lexer.Keyword("from"), ..rest] if depth == 0 -> #(list.reverse(acc), rest)
-    [token, ..rest] -> split_at_from(rest, depth, [token, ..acc])
-  }
-}
-
 fn extract_view_columns(tokens: List(lexer.Token)) -> List(ViewColumn) {
   let groups = token_utils.split_on_commas(tokens)
   list.filter_map(groups, fn(col_tokens) {
     // Check for AS alias (last two tokens: Keyword("as"), Ident/QuotedIdent)
-    let reversed = list.reverse(col_tokens)
-    case reversed {
-      [lexer.Ident(alias), lexer.Keyword("as"), ..rest] ->
+    case list.reverse(col_tokens) {
+      [lexer.Ident(alias), lexer.Keyword("as"), ..rest]
+      | [lexer.QuotedIdent(alias), lexer.Keyword("as"), ..rest] ->
         Ok(ViewColumn(name: alias, expr_tokens: list.reverse(rest)))
-      [lexer.QuotedIdent(alias), lexer.Keyword("as"), ..rest] ->
-        Ok(ViewColumn(name: alias, expr_tokens: list.reverse(rest)))
-      _ -> {
-        // Check for table.column → use column
-        case list.reverse(reversed) {
-          [lexer.Ident(_table), lexer.Dot, lexer.Ident(col)] ->
-            Ok(ViewColumn(name: col, expr_tokens: col_tokens))
-          _ ->
-            // Use the last identifier
-            case reversed {
-              [lexer.Ident(name), ..] ->
-                Ok(ViewColumn(name: name, expr_tokens: col_tokens))
-              [lexer.QuotedIdent(name), ..] ->
-                Ok(ViewColumn(name: name, expr_tokens: col_tokens))
-              _ -> Error(Nil)
-            }
-        }
-      }
+      // `column`, `table.column` or an expression ending in a name
+      [lexer.Ident(name), ..] | [lexer.QuotedIdent(name), ..] ->
+        Ok(ViewColumn(name:, expr_tokens: col_tokens))
+      _ -> Error(Nil)
     }
   })
 }
@@ -432,13 +350,11 @@ fn resolve_column_from_expr_tokens(
   tables: List(model.Table),
 ) -> Option(model.Column) {
   case expr_tokens {
-    [lexer.Ident(name)] -> find_column_in_tables(tables, string.lowercase(name))
-    [lexer.QuotedIdent(name)] ->
-      find_column_in_tables(tables, string.lowercase(name))
-    [lexer.Ident(_table), lexer.Dot, lexer.Ident(col)] ->
-      find_column_in_tables(tables, string.lowercase(col))
-    [lexer.QuotedIdent(_table), lexer.Dot, lexer.Ident(col)] ->
-      find_column_in_tables(tables, string.lowercase(col))
+    [lexer.Ident(name)]
+    | [lexer.QuotedIdent(name)]
+    | [lexer.Ident(_), lexer.Dot, lexer.Ident(name)]
+    | [lexer.QuotedIdent(_), lexer.Dot, lexer.Ident(name)] ->
+      find_column_in_tables(tables, name)
     _ -> None
   }
 }
@@ -505,14 +421,12 @@ fn extract_aggregate_inner_type(
 ) -> Option(model.Column) {
   case tokens {
     [lexer.Ident(name), lexer.RParen, ..]
-    | [lexer.Ident(name), lexer.Comma, ..] ->
-      find_column_in_tables(tables, string.lowercase(name))
-    [lexer.Ident(_table), lexer.Dot, lexer.Ident(col), lexer.RParen, ..]
-    | [lexer.Ident(_table), lexer.Dot, lexer.Ident(col), lexer.Comma, ..] ->
-      find_column_in_tables(tables, string.lowercase(col))
-    [lexer.Keyword("distinct"), lexer.Ident(name), lexer.RParen, ..]
+    | [lexer.Ident(name), lexer.Comma, ..]
+    | [lexer.Ident(_), lexer.Dot, lexer.Ident(name), lexer.RParen, ..]
+    | [lexer.Ident(_), lexer.Dot, lexer.Ident(name), lexer.Comma, ..]
+    | [lexer.Keyword("distinct"), lexer.Ident(name), lexer.RParen, ..]
     | [lexer.Keyword("distinct"), lexer.Ident(name), lexer.Comma, ..] ->
-      find_column_in_tables(tables, string.lowercase(name))
+      find_column_in_tables(tables, name)
     _ -> None
   }
 }
@@ -617,14 +531,14 @@ fn extract_alter_table_parts(
       lexer.Keyword("add"),
       lexer.Keyword("column"),
       ..rest
-    ] -> #(extract_ident(name_tok), strip_if_not_exists(rest))
-    [
-      lexer.Keyword("alter"),
-      lexer.Keyword("table"),
-      name_tok,
-      lexer.Keyword("add"),
-      ..rest
-    ] -> #(extract_ident(name_tok), strip_if_not_exists(rest))
+    ]
+    | [
+        lexer.Keyword("alter"),
+        lexer.Keyword("table"),
+        name_tok,
+        lexer.Keyword("add"),
+        ..rest
+      ] -> #(extract_ident(name_tok), strip_if_not_exists(rest))
     _ -> #("", [])
   }
 }
@@ -645,8 +559,7 @@ fn strip_if_not_exists(tokens: List(lexer.Token)) -> List(lexer.Token) {
 
 fn extract_ident(token: lexer.Token) -> String {
   case token {
-    lexer.Ident(n) -> naming.normalize_identifier(n)
-    lexer.QuotedIdent(n) -> naming.normalize_identifier(n)
+    lexer.Ident(n) | lexer.QuotedIdent(n) -> naming.normalize_identifier(n)
     _ -> ""
   }
 }
@@ -665,16 +578,13 @@ fn parse_statement_tokens(
 ) -> Result(StatementResult, ParseError) {
   case is_create_table_tokens(tokens) {
     True -> {
-      use maybe_table <- result.try(parse_create_table_tokens(
+      use #(table, new_enums) <- result.map(parse_create_table_tokens(
         path,
         tokens,
         enums,
         engine,
       ))
-      case maybe_table {
-        Some(#(table, new_enums)) -> Ok(CreateTableResult(table:, new_enums:))
-        None -> Ok(Ignored)
-      }
+      CreateTableResult(table:, new_enums:)
     }
     False ->
       case classify_unknown_statement(tokens, engine) {
@@ -695,8 +605,8 @@ type UnknownStatementKind {
 }
 
 type DDLAction {
-  DropTable(table_name: String)
-  DropView(view_name: String)
+  /// `DROP TABLE` and `DROP VIEW`; the catalog keeps both as tables.
+  DropRelation(name: String)
   DropType(type_name: String)
   AlterDropColumn(table_name: String, column_name: String)
   AlterRenameTable(old_name: String, new_name: String)
@@ -756,9 +666,9 @@ fn classify_unknown_statement(
     ["release", ..] -> SilentlyIgnored
     ["set", ..] -> SilentlyIgnored
 
-    ["drop", "table", ..] -> parse_drop_table(tokens)
-    ["drop", "view", ..] -> parse_drop_view(tokens)
-    ["drop", "type", ..] -> parse_drop_type(tokens)
+    ["drop", "table", ..] | ["drop", "view", ..] ->
+      parse_drop(tokens, DropRelation)
+    ["drop", "type", ..] -> parse_drop(tokens, DropType)
 
     ["alter", "table", ..] -> classify_alter_table_from_tokens(tokens)
 
@@ -777,35 +687,14 @@ fn classify_unknown_statement(
   }
 }
 
-/// Parse DROP TABLE [IF EXISTS] <name> from the token list.
-fn parse_drop_table(tokens: List(lexer.Token)) -> UnknownStatementKind {
+/// Parse `DROP TABLE | VIEW | TYPE [IF EXISTS] <name>` from the token list.
+fn parse_drop(
+  tokens: List(lexer.Token),
+  action: fn(String) -> DDLAction,
+) -> UnknownStatementKind {
   case tokens {
-    [_, _, lexer.Keyword("if"), lexer.Keyword("exists"), name_tok, ..] ->
-      DestructiveDDL(DropTable(table_name: extract_ident(name_tok)))
-    [_, _, name_tok, ..] ->
-      DestructiveDDL(DropTable(table_name: extract_ident(name_tok)))
-    _ -> SilentlyIgnored
-  }
-}
-
-/// Parse DROP VIEW [IF EXISTS] <name> from the token list.
-fn parse_drop_view(tokens: List(lexer.Token)) -> UnknownStatementKind {
-  case tokens {
-    [_, _, lexer.Keyword("if"), lexer.Keyword("exists"), name_tok, ..] ->
-      DestructiveDDL(DropView(view_name: extract_ident(name_tok)))
-    [_, _, name_tok, ..] ->
-      DestructiveDDL(DropView(view_name: extract_ident(name_tok)))
-    _ -> SilentlyIgnored
-  }
-}
-
-/// Parse DROP TYPE [IF EXISTS] <name> from the token list.
-fn parse_drop_type(tokens: List(lexer.Token)) -> UnknownStatementKind {
-  case tokens {
-    [_, _, lexer.Keyword("if"), lexer.Keyword("exists"), name_tok, ..] ->
-      DestructiveDDL(DropType(type_name: extract_ident(name_tok)))
-    [_, _, name_tok, ..] ->
-      DestructiveDDL(DropType(type_name: extract_ident(name_tok)))
+    [_, _, lexer.Keyword("if"), lexer.Keyword("exists"), name_tok, ..]
+    | [_, _, name_tok, ..] -> DestructiveDDL(action(extract_ident(name_tok)))
     _ -> SilentlyIgnored
   }
 }
@@ -819,8 +708,7 @@ fn classify_alter_table_from_tokens(
     [_, _, ..rest] -> rest
     _ -> []
   }
-  let #(after_modifiers, _) = skip_alter_modifiers(after_alter_table)
-  case after_modifiers {
+  case skip_alter_modifiers(after_alter_table) {
     [name_tok, ..rest] -> {
       let table_name = extract_ident(name_tok)
       classify_alter_action_tokens(table_name, rest)
@@ -829,14 +717,12 @@ fn classify_alter_table_from_tokens(
   }
 }
 
-fn skip_alter_modifiers(
-  tokens: List(lexer.Token),
-) -> #(List(lexer.Token), Bool) {
+fn skip_alter_modifiers(tokens: List(lexer.Token)) -> List(lexer.Token) {
   case tokens {
     [lexer.Keyword("if"), lexer.Keyword("exists"), ..rest] ->
       skip_alter_modifiers(rest)
     [lexer.Keyword("only"), ..rest] -> skip_alter_modifiers(rest)
-    _ -> #(tokens, False)
+    _ -> tokens
   }
 }
 
@@ -847,17 +733,14 @@ fn classify_alter_action_tokens(
   let words = tokens |> list.take(8) |> list.map(token_keyword_text)
   case words {
     ["drop", "constraint", ..] -> SilentlyIgnored
-    ["drop", "column", "if", "exists", col_name, ..] ->
-      DestructiveDDL(AlterDropColumn(table_name:, column_name: col_name))
-    ["drop", "column", col_name, ..] ->
-      DestructiveDDL(AlterDropColumn(table_name:, column_name: col_name))
-    ["drop", col_name, ..] ->
+    ["drop", "column", "if", "exists", col_name, ..]
+    | ["drop", "column", col_name, ..]
+    | ["drop", col_name, ..] ->
       DestructiveDDL(AlterDropColumn(table_name:, column_name: col_name))
     ["rename", "to", new_name, ..] ->
       DestructiveDDL(AlterRenameTable(old_name: table_name, new_name:))
-    ["rename", "column", old_name, "to", new_name, ..] ->
-      DestructiveDDL(AlterRenameColumn(table_name:, old_name:, new_name:))
-    ["rename", old_name, "to", new_name, ..] ->
+    ["rename", "column", old_name, "to", new_name, ..]
+    | ["rename", old_name, "to", new_name, ..] ->
       DestructiveDDL(AlterRenameColumn(table_name:, old_name:, new_name:))
     ["alter", "column", _col_name, "set", "not", "null", ..] ->
       DestructiveDDL(AlterColumnSetNotNull(
@@ -877,17 +760,9 @@ fn classify_alter_action_tokens(
         type_tokens: extract_alter_type_tokens(tokens),
       ))
     // MySQL: MODIFY [COLUMN] <name> <type> [constraints...]
-    ["modify", "column", ..] -> classify_mysql_modify(table_name, tokens)
     ["modify", _, ..] -> classify_mysql_modify(table_name, tokens)
     // MySQL: CHANGE [COLUMN] <old> <new> <type> [constraints...]
-    ["change", "column", ..] -> classify_mysql_change(table_name, tokens)
     ["change", _, _, ..] -> classify_mysql_change(table_name, tokens)
-    ["add", "constraint", ..] -> SilentlyIgnored
-    ["add", "primary", ..] -> SilentlyIgnored
-    ["add", "unique", ..] -> SilentlyIgnored
-    ["add", "foreign", ..] -> SilentlyIgnored
-    ["add", "check", ..] -> SilentlyIgnored
-    ["add", "index", ..] -> SilentlyIgnored
     _ -> SilentlyIgnored
   }
 }
@@ -901,12 +776,7 @@ fn classify_mysql_modify(
   table_name: String,
   tokens: List(lexer.Token),
 ) -> UnknownStatementKind {
-  let after_modify = case tokens {
-    [_, lexer.Keyword("column"), ..rest] -> rest
-    [_, ..rest] -> rest
-    _ -> []
-  }
-  case after_modify {
+  case skip_optional_column(tokens) {
     [name_tok, ..rest] -> {
       let column_name = extract_ident(name_tok)
       let type_tokens = take_type_tokens_from_lexer(rest, [])
@@ -928,12 +798,7 @@ fn classify_mysql_change(
   table_name: String,
   tokens: List(lexer.Token),
 ) -> UnknownStatementKind {
-  let after_change = case tokens {
-    [_, lexer.Keyword("column"), ..rest] -> rest
-    [_, ..rest] -> rest
-    _ -> []
-  }
-  case after_change {
+  case skip_optional_column(tokens) {
     [old_tok, new_tok, ..rest] -> {
       let old_name = extract_ident(old_tok)
       let new_name = extract_ident(new_tok)
@@ -951,11 +816,19 @@ fn classify_mysql_change(
   }
 }
 
+/// The tokens after the leading `MODIFY [COLUMN]` or `CHANGE [COLUMN]`.
+fn skip_optional_column(tokens: List(lexer.Token)) -> List(lexer.Token) {
+  case tokens {
+    [_, lexer.Keyword("column"), ..rest] | [_, ..rest] -> rest
+    [] -> []
+  }
+}
+
 /// Extract the column name from ALTER [COLUMN] <name> ... tokens.
 fn extract_alter_column_name(tokens: List(lexer.Token)) -> String {
   case tokens {
-    [_, lexer.Keyword("column"), name_tok, ..] -> extract_ident(name_tok)
-    [_, name_tok, ..] -> extract_ident(name_tok)
+    [_, lexer.Keyword("column"), name_tok, ..] | [_, name_tok, ..] ->
+      extract_ident(name_tok)
     _ -> ""
   }
 }
@@ -972,21 +845,10 @@ fn extract_alter_type_tokens(tokens: List(lexer.Token)) -> List(lexer.Token) {
     // lexer no longer reserves it as a keyword.
     [lexer.Ident(t), ..rest] ->
       case string.lowercase(t) {
-        "type" -> take_until_using(rest, [])
+        "type" -> list.take_while(rest, fn(t) { t != lexer.Keyword("using") })
         _ -> extract_alter_type_tokens(rest)
       }
     [_, ..rest] -> extract_alter_type_tokens(rest)
-  }
-}
-
-fn take_until_using(
-  tokens: List(lexer.Token),
-  acc: List(lexer.Token),
-) -> List(lexer.Token) {
-  case tokens {
-    [] -> list.reverse(acc)
-    [lexer.Keyword("using"), ..] -> list.reverse(acc)
-    [tok, ..rest] -> take_until_using(rest, [tok, ..acc])
   }
 }
 
@@ -1003,17 +865,10 @@ fn apply_ddl_action(
   engine: model.Engine,
 ) -> Result(#(List(model.Table), List(model.EnumDef)), ParseError) {
   case action {
-    DropTable(table_name:) ->
+    DropRelation(name:) ->
       Ok(#(
         list.filter(tables, fn(t) {
-          string.lowercase(t.name) != string.lowercase(table_name)
-        }),
-        enums,
-      ))
-    DropView(view_name:) ->
-      Ok(#(
-        list.filter(tables, fn(t) {
-          string.lowercase(t.name) != string.lowercase(view_name)
+          string.lowercase(t.name) != string.lowercase(name)
         }),
         enums,
       ))
@@ -1152,16 +1007,11 @@ fn summarise_unknown_mysql_statement(words: List(String)) -> String {
 fn token_keyword_text(token: lexer.Token) -> String {
   case token {
     lexer.Keyword(k) -> k
-    lexer.Ident(i) -> string.lowercase(i)
-    lexer.QuotedIdent(i) -> string.lowercase(i)
+    lexer.Ident(i) | lexer.QuotedIdent(i) -> string.lowercase(i)
     _ -> ""
   }
 }
 
-/// Apply `update` to the column named `column_name` inside `table_name`,
-/// leaving all other columns and tables untouched. Used by every ALTER
-/// path that rewrites a single column in place so the per-action code
-/// does not repeat the table/column-walking boilerplate.
 /// Apply `update` to the table named `table_name` (case-insensitive).
 fn rewrite_table(
   tables: List(model.Table),
@@ -1200,9 +1050,8 @@ fn rewrite_column(
 /// type tokens may contain an inline `ENUM(...)` / `SET(...)`, in
 /// which case we synthesize a fresh `EnumDef` (named after the target
 /// column) and return it for the caller to append to the catalog.
-/// Otherwise we fall back to the engine-aware classifier; an
-/// unrecognised type leaves the existing column type unchanged
-/// (`StringType` is *not* used as a silent fallback).
+/// Otherwise the type is a declared enum or a built-in type, and an
+/// unrecognised one becomes `StringType`.
 fn resolve_mysql_alter_type(
   type_tokens: List(lexer.Token),
   table_name: String,
@@ -1219,14 +1068,10 @@ fn resolve_mysql_alter_type(
     )
     None -> {
       let type_text = render_type_tokens(type_tokens)
-      let resolved = case find_enum(type_text, enums) {
-        Some(enum_name) -> Ok(model.EnumType(enum_name))
-        None -> model.parse_sql_type_for_engine(type_text, engine)
-      }
-      case resolved {
-        Ok(t) -> #(t, enums)
-        Error(_) -> #(model.StringType, enums)
-      }
+      let scalar_type =
+        resolve_column_type(type_text, enums, engine)
+        |> result.unwrap(model.StringType)
+      #(scalar_type, enums)
     }
   }
 }
@@ -1236,18 +1081,10 @@ fn is_create_table_tokens(tokens: List(lexer.Token)) -> Bool {
     [lexer.Keyword("create"), lexer.Keyword("table"), ..] -> True
     [
       lexer.Keyword("create"),
-      lexer.Keyword("temporary"),
+      lexer.Keyword(modifier),
       lexer.Keyword("table"),
       ..
-    ] -> True
-    [lexer.Keyword("create"), lexer.Keyword("temp"), lexer.Keyword("table"), ..] ->
-      True
-    [
-      lexer.Keyword("create"),
-      lexer.Keyword("unlogged"),
-      lexer.Keyword("table"),
-      ..
-    ] -> True
+    ] -> list.contains(["temporary", "temp", "unlogged"], modifier)
     _ -> False
   }
 }
@@ -1260,7 +1097,6 @@ fn find_column_in_tables(
     list.find(table.columns, fn(col) {
       string.lowercase(col.name) == string.lowercase(column_name)
     })
-    |> result.map_error(fn(_) { Nil })
   })
   |> option.from_result
 }
@@ -1270,7 +1106,7 @@ fn parse_create_table_tokens(
   tokens: List(lexer.Token),
   enums: List(model.EnumDef),
   engine: model.Engine,
-) -> Result(Option(#(model.Table, List(model.EnumDef))), ParseError) {
+) -> Result(#(model.Table, List(model.EnumDef)), ParseError) {
   // Find the table name: last Ident/QuotedIdent before the first LParen
   let #(header, body) = split_at_lparen(tokens, [])
 
@@ -1301,7 +1137,7 @@ fn parse_create_table_tokens(
         enums,
         engine,
       ))
-      Ok(Some(#(model.Table(name: table_name, columns:), new_enums)))
+      Ok(#(model.Table(name: table_name, columns:), new_enums))
     }
   }
 }
@@ -1413,37 +1249,13 @@ fn parse_column_tokens(
         // Non-reserved SQL keywords like `action`, `name`, `order`
         // are frequently used as column identifiers in user schemas.
         // Accept them here the same way Ident/QuotedIdent are handled.
-        lexer.Keyword(n) ->
+        lexer.Keyword(n) | lexer.Ident(n) | lexer.QuotedIdent(n) ->
           parse_named_column(path, table_name, n, tokens, rest, enums, engine)
-        lexer.Ident(n) | lexer.QuotedIdent(n) -> {
-          let name = naming.normalize_identifier(n)
-          let type_toks = take_type_tokens_from_lexer(rest, [])
-
-          case type_toks {
-            [] ->
-              Error(InvalidColumn(
-                path:,
-                table: table_name,
-                detail: "missing type for column " <> name,
-              ))
-            _ ->
-              build_column_from_type_tokens(
-                path,
-                table_name,
-                name,
-                tokens,
-                type_toks,
-                enums,
-                engine,
-              )
-          }
-        }
         _ -> Ok(None)
       }
   }
 }
 
-/// Shared logic for `parse_named_column` and `parse_column_tokens`.
 /// Inspects the column's type tokens, detects MySQL inline `ENUM(...)`
 /// or `SET(...)` when `engine == MySQL`, synthesizes enum definitions,
 /// and falls through to the shared lookup / `parse_sql_type` pipeline
@@ -1471,15 +1283,15 @@ fn build_column_from_type_tokens(
     Some(InlineEnum(scalar_type:, new_enum:)) ->
       Ok(Some(#(model.Column(name:, scalar_type:, nullable:), [new_enum])))
     None -> {
-      use scalar_type <- result.try(case find_enum(type_text, enums) {
-        Some(enum_name) -> Ok(model.EnumType(enum_name))
-        None ->
-          infer_scalar_type_for_engine(type_text, engine)
-          |> result.map_error(fn(detail) {
-            InvalidColumn(path:, table: table_name, detail:)
-          })
-      })
-      Ok(Some(#(model.Column(name:, scalar_type:, nullable:), [])))
+      use scalar_type <- result.map(
+        resolve_column_type(type_text, enums, engine)
+        |> result.replace_error(InvalidColumn(
+          path:,
+          table: table_name,
+          detail: unrecognized_type_detail(type_text),
+        )),
+      )
+      Some(#(model.Column(name:, scalar_type:, nullable:), []))
     }
   }
 }
@@ -1504,41 +1316,25 @@ fn detect_mysql_inline_enum_set(
   column_name: String,
   engine: model.Engine,
 ) -> Option(InlineEnumDetection) {
-  case engine {
-    model.MySQL ->
-      case type_toks {
-        [lexer.Keyword("enum"), lexer.LParen, ..rest] -> {
-          let values = extract_enum_values(rest, [])
-          let synthetic = synthetic_enum_name(table_name, column_name)
-          Some(InlineEnum(
-            scalar_type: model.EnumType(synthetic),
-            new_enum: model.EnumDef(
-              name: synthetic,
-              values:,
-              kind: model.MySqlEnum,
-            ),
-          ))
-        }
-        [lexer.Keyword("set"), lexer.LParen, ..rest] -> {
-          let values = extract_enum_values(rest, [])
-          let synthetic = synthetic_enum_name(table_name, column_name)
-          Some(InlineEnum(
-            scalar_type: model.SetType(synthetic),
-            new_enum: model.EnumDef(
-              name: synthetic,
-              values:,
-              kind: model.MySqlSet,
-            ),
-          ))
-        }
-        _ -> None
-      }
-    _ -> None
+  let name =
+    string.lowercase(table_name) <> "_" <> string.lowercase(column_name)
+  case engine, type_toks {
+    model.MySQL, [lexer.Keyword("enum"), lexer.LParen, ..rest] -> {
+      let values = extract_enum_values(rest, [])
+      Some(InlineEnum(
+        scalar_type: model.EnumType(name),
+        new_enum: model.EnumDef(name:, values:, kind: model.MySqlEnum),
+      ))
+    }
+    model.MySQL, [lexer.Keyword("set"), lexer.LParen, ..rest] -> {
+      let values = extract_enum_values(rest, [])
+      Some(InlineEnum(
+        scalar_type: model.SetType(name),
+        new_enum: model.EnumDef(name:, values:, kind: model.MySqlSet),
+      ))
+    }
+    _, _ -> None
   }
-}
-
-fn synthetic_enum_name(table_name: String, column_name: String) -> String {
-  string.lowercase(table_name) <> "_" <> string.lowercase(column_name)
 }
 
 fn take_type_tokens_from_lexer(
@@ -1584,11 +1380,11 @@ fn render_type_tokens_loop(
       }
     [tok, ..rest] -> {
       let token_text = case tok {
-        lexer.Keyword(k) -> k
-        lexer.Ident(n) -> n
-        lexer.QuotedIdent(n) -> n
-        lexer.NumberLit(n) -> n
-        lexer.Operator(op) -> op
+        lexer.Keyword(text)
+        | lexer.Ident(text)
+        | lexer.QuotedIdent(text)
+        | lexer.NumberLit(text)
+        | lexer.Operator(text) -> text
         lexer.LParen -> "("
         lexer.RParen -> ")"
         lexer.Comma -> ","
@@ -1620,19 +1416,25 @@ fn tokens_contain_keyword(tokens: List(lexer.Token), keyword: String) -> Bool {
   })
 }
 
-fn infer_scalar_type_for_engine(
+/// The declared enum called `type_text`, or else the built-in type.
+fn resolve_column_type(
   type_text: String,
+  enums: List(model.EnumDef),
   engine: model.Engine,
-) -> Result(model.ScalarType, String) {
-  model.parse_sql_type_for_engine(type_text, engine)
-  |> result.replace_error(
-    "unrecognized SQL type \""
-    <> type_text
-    <> "\". Supported types: int, serial, float, numeric, decimal, bool, text,"
-    <> " char, bytea, uuid, json, jsonb, timestamp, datetime, date, time,"
-    <> " interval. Hint: add a type override in sqlode.yaml under"
-    <> " overrides.db_type",
-  )
+) -> Result(model.ScalarType, Nil) {
+  case find_enum(type_text, enums) {
+    Some(enum_name) -> Ok(model.EnumType(enum_name))
+    None -> model.parse_sql_type_for_engine(type_text, engine)
+  }
+}
+
+fn unrecognized_type_detail(type_text: String) -> String {
+  "unrecognized SQL type \""
+  <> type_text
+  <> "\". Supported types: int, serial, float, numeric, decimal, bool, text,"
+  <> " char, bytea, uuid, json, jsonb, timestamp, datetime, date, time,"
+  <> " interval. Hint: add a type override in sqlode.yaml under"
+  <> " overrides.db_type"
 }
 
 fn is_column_constraint(keyword: String) -> Bool {

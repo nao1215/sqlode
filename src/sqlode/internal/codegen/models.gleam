@@ -34,10 +34,7 @@ pub fn render(
 
   let row_types =
     queries
-    |> list.filter(fn(query) {
-      model.is_result_command(query.base.command)
-      && !list.is_empty(query.result_columns)
-    })
+    |> list.filter(common.has_result_columns)
     |> list.map(render_row_type_or_alias(
       naming_ctx,
       _,
@@ -252,17 +249,10 @@ fn render_semantic_type_aliases(
   catalog: model.Catalog,
   queries: List(model.AnalyzedQuery),
 ) -> String {
-  let all_types = collect_rich_scalar_types(catalog, queries)
-
-  all_types
+  collect_rich_scalar_types(catalog, queries)
   |> list.map(fn(scalar_type) {
-    let alias_name =
-      type_mapping.scalar_type_to_gleam_type(scalar_type, model.RichMapping)
-    builder.concat([
-      builder.line("pub type " <> alias_name <> " ="),
-      builder.line("  String"),
-    ])
-    |> builder.render
+    type_mapping.scalar_type_to_gleam_type(scalar_type, model.RichMapping)
+    |> render_alias("String")
   })
   |> string.join("\n\n")
 }
@@ -271,9 +261,7 @@ fn render_strong_type_wrappers(
   catalog: model.Catalog,
   queries: List(model.AnalyzedQuery),
 ) -> String {
-  let all_types = collect_rich_scalar_types(catalog, queries)
-
-  all_types
+  collect_rich_scalar_types(catalog, queries)
   |> list.map(fn(scalar_type) {
     let type_name =
       type_mapping.scalar_type_to_gleam_type(scalar_type, model.StrongMapping)
@@ -301,49 +289,17 @@ fn collect_rich_scalar_types(
   catalog: model.Catalog,
   queries: List(model.AnalyzedQuery),
 ) -> List(model.ScalarType) {
-  let table_types =
-    catalog.tables
-    |> list.flat_map(fn(table) {
-      list.filter_map(table.columns, fn(col) {
-        case type_mapping.is_rich_type(col.scalar_type) {
-          True -> Ok(col.scalar_type)
-          False -> Error(Nil)
-        }
-      })
-    })
-
-  let query_types =
-    queries
-    |> list.flat_map(fn(query) {
-      list.filter_map(query.result_columns, fn(item) {
-        case item {
-          model.ScalarResult(model.ResultColumn(scalar_type:, ..)) ->
-            case type_mapping.is_rich_type(scalar_type) {
-              True -> Ok(scalar_type)
-              False -> Error(Nil)
-            }
-          model.EmbeddedResult(..) -> Error(Nil)
-        }
-      })
-    })
-
-  // Params bring their own rich scalars into scope. Without this,
+  // Params bring their own rich scalars into scope. Without them,
   // a write-only query (`:exec`) whose table is pruned away by
   // `omit_unused_models` would reference `SqlUuid` / `SqlTimestamp`
   // in `params.gleam` / `queries.gleam` without the wrapper types
   // being emitted from `models.gleam`.
-  let param_types =
-    queries
-    |> list.flat_map(fn(query) {
-      list.filter_map(query.params, fn(p) {
-        case type_mapping.is_rich_type(p.scalar_type) {
-          True -> Ok(p.scalar_type)
-          False -> Error(Nil)
-        }
-      })
-    })
-
-  list.flatten([table_types, query_types, param_types])
+  list.flatten([
+    common.catalog_scalar_types(catalog),
+    common.result_scalar_types(queries),
+    common.param_scalar_types(queries),
+  ])
+  |> list.filter(type_mapping.is_rich_type)
   |> list.unique
   |> list.sort(fn(a, b) {
     string.compare(
@@ -354,20 +310,9 @@ fn collect_rich_scalar_types(
 }
 
 fn needs_option_import_for_results(queries: List(model.AnalyzedQuery)) -> Bool {
-  list.any(queries, fn(query) {
-    case model.is_result_command(query.base.command) {
-      True ->
-        list.any(query.result_columns, fn(item) {
-          case item {
-            model.ScalarResult(model.ResultColumn(nullable: True, ..)) -> True
-            model.ScalarResult(..) -> False
-            model.EmbeddedResult(model.EmbeddedColumn(columns:, ..)) ->
-              list.any(columns, fn(c) { c.nullable })
-          }
-        })
-      False -> False
-    }
-  })
+  queries
+  |> list.filter(common.has_result_columns)
+  |> list.any(common.has_nullable_result)
 }
 
 fn needs_option_import_for_tables(catalog: model.Catalog) -> Bool {
@@ -412,33 +357,35 @@ fn render_table_type(
   type_mapping: model.TypeMapping,
   emit_exact_table_names: Bool,
 ) -> String {
-  let type_name =
-    naming.table_type_name(naming_ctx, table.name, emit_exact_table_names)
-
   let fields =
     table.columns
-    |> list.map(fn(col) {
-      let gleam_type = case col.nullable {
-        True ->
-          "Option("
-          <> type_mapping.scalar_type_to_gleam_type(
-            col.scalar_type,
-            type_mapping,
-          )
-          <> ")"
-        False ->
-          type_mapping.scalar_type_to_gleam_type(col.scalar_type, type_mapping)
-      }
-      naming.to_snake_case(naming_ctx, col.name) <> ": " <> gleam_type
+    |> list.map(fn(column) {
+      render_field(
+        naming_ctx,
+        column.name,
+        column.scalar_type,
+        column.nullable,
+        type_mapping,
+      )
     })
     |> string.join(", ")
 
-  builder.concat([
-    builder.line("pub type " <> type_name <> " {"),
-    builder.line("  " <> type_name <> "(" <> fields <> ")"),
-    builder.line("}"),
-  ])
-  |> builder.render
+  naming.table_type_name(naming_ctx, table.name, emit_exact_table_names)
+  |> common.gleam_type(fields)
+}
+
+fn render_field(
+  naming_ctx: naming.NamingContext,
+  name: String,
+  scalar_type: model.ScalarType,
+  nullable: Bool,
+  type_mapping: model.TypeMapping,
+) -> String {
+  let gleam_type =
+    type_mapping.scalar_type_to_gleam_type(scalar_type, type_mapping)
+  naming.to_snake_case(naming_ctx, name)
+  <> ": "
+  <> common.option_type(gleam_type, nullable)
 }
 
 fn render_row_type_or_alias(
@@ -448,76 +395,49 @@ fn render_row_type_or_alias(
   type_mapping: model.TypeMapping,
   emit_exact_table_names: Bool,
 ) -> String {
-  let row_type_name =
-    naming.to_pascal_case(naming_ctx, query.base.name) <> "Row"
+  let type_name = naming.to_pascal_case(naming_ctx, query.base.name) <> "Row"
 
   case dict.get(table_matches, query.base.function_name) {
-    Ok(table_type_name) ->
-      builder.concat([
-        builder.line("pub type " <> row_type_name <> " ="),
-        builder.line("  " <> table_type_name),
-      ])
-      |> builder.render
-    Error(_) ->
-      render_row_type(naming_ctx, query, type_mapping, emit_exact_table_names)
+    Ok(table_type_name) -> render_alias(type_name, table_type_name)
+    Error(Nil) ->
+      query.result_columns
+      |> list.map(render_row_field(
+        naming_ctx,
+        _,
+        type_mapping,
+        emit_exact_table_names,
+      ))
+      |> string.join(", ")
+      |> common.gleam_type(type_name, _)
   }
 }
 
-fn render_row_type(
+fn render_alias(name: String, aliased: String) -> String {
+  "pub type " <> name <> " =\n  " <> aliased
+}
+
+fn render_row_field(
   naming_ctx: naming.NamingContext,
-  query: model.AnalyzedQuery,
+  item: model.ResultItem,
   type_mapping: model.TypeMapping,
   emit_exact_table_names: Bool,
 ) -> String {
-  let type_name = naming.to_pascal_case(naming_ctx, query.base.name) <> "Row"
-
-  case query.result_columns {
-    [] -> ""
-    columns -> {
-      let fields =
-        columns
-        |> list.map(fn(col) {
-          case col {
-            model.ScalarResult(model.ResultColumn(
-              name:,
-              scalar_type:,
-              nullable:,
-              ..,
-            )) -> {
-              let gleam_type = case nullable {
-                True ->
-                  "Option("
-                  <> type_mapping.scalar_type_to_gleam_type(
-                    scalar_type,
-                    type_mapping,
-                  )
-                  <> ")"
-                False ->
-                  type_mapping.scalar_type_to_gleam_type(
-                    scalar_type,
-                    type_mapping,
-                  )
-              }
-              naming.to_snake_case(naming_ctx, name) <> ": " <> gleam_type
-            }
-            model.EmbeddedResult(model.EmbeddedColumn(name:, table_name:, ..)) ->
-              naming.to_snake_case(naming_ctx, name)
-              <> ": "
-              <> naming.table_type_name(
-                naming_ctx,
-                table_name,
-                emit_exact_table_names,
-              )
-          }
-        })
-        |> string.join(", ")
-
-      builder.concat([
-        builder.line("pub type " <> type_name <> " {"),
-        builder.line("  " <> type_name <> "(" <> fields <> ")"),
-        builder.line("}"),
-      ])
-      |> builder.render
-    }
+  case item {
+    model.ScalarResult(column) ->
+      render_field(
+        naming_ctx,
+        column.name,
+        column.scalar_type,
+        column.nullable,
+        type_mapping,
+      )
+    model.EmbeddedResult(embedded) ->
+      naming.to_snake_case(naming_ctx, embedded.name)
+      <> ": "
+      <> naming.table_type_name(
+        naming_ctx,
+        embedded.table_name,
+        emit_exact_table_names,
+      )
   }
 }

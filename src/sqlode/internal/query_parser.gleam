@@ -1,3 +1,4 @@
+import gleam/bool
 import gleam/dict
 import gleam/int
 import gleam/list
@@ -7,6 +8,8 @@ import gleam/string
 import sqlode/internal/lexer
 import sqlode/internal/model
 import sqlode/internal/naming
+import sqlode/internal/query_analyzer/placeholder
+import sqlode/internal/query_analyzer/token_utils
 import sqlode/internal/query_ir
 import sqlode/runtime
 
@@ -148,78 +151,55 @@ fn finalize_pending(
 ) -> Result(List(query_ir.TokenizedQuery), ParseError) {
   case pending {
     None -> Ok(parsed_rev)
-    Some(PendingQuery(name:, function_name:, command:, start_line:, body_rev:)) -> {
-      let sql =
-        body_rev
-        |> list.reverse
-        |> string.join("\n")
-        |> string.trim
+    Some(PendingQuery(
+      name:,
+      function_name:,
+      command:,
+      start_line: line,
+      body_rev:,
+    )) -> {
+      let sql = body_rev |> list.reverse |> string.join("\n") |> string.trim
+      use <- bool.guard(sql == "", Error(MissingSql(path:, line:, name:)))
 
-      case sql == "" {
-        True -> Error(MissingSql(path:, line: start_line, name:))
-        False -> {
-          // Phase 1: Tokenize the raw SQL
-          let tokens = lexer.tokenize(sql, engine)
+      // Expand the `@name` shorthands (not on MySQL), then the
+      // sqlode.arg/narg/slice(...) macros. The checks run on what is
+      // left, so every placeholder they see was written by the user.
+      let #(tokens, at_macros, next_idx) =
+        expand_at_name_tokens(engine, lexer.tokenize(sql, engine), 1)
+      let #(tokens, expanded_macros) = expand_macro_tokens(tokens, next_idx)
 
-          // Phase 2: Expand @name shorthands in token list (non-MySQL)
-          let #(tokens, at_macros, next_idx) =
-            expand_at_name_tokens(engine, tokens, 1)
-
-          // Phase 3: Expand sqlode.arg/narg/slice(...) macros in token list
-          let #(tokens, expanded_macros) = expand_macro_tokens(tokens, next_idx)
-
-          let macros = list.append(at_macros, expanded_macros)
-
-          // Phase 4: Validate remaining raw placeholders match the engine
-          case
-            find_sqlc_macro(tokens),
-            validate_placeholder_syntax(engine, tokens)
-          {
-            Ok(macro_name), _ ->
-              Error(SqlcMacro(path:, line: start_line, name:, macro_name:))
-            Error(Nil), Error(token) ->
-              Error(InvalidPlaceholder(
-                path:,
-                line: start_line,
-                name:,
-                engine:,
-                token:,
-              ))
-            Error(Nil), Ok(Nil) ->
-              case validate_upsert_tails(engine, tokens) {
-                Error(tail) ->
-                  Error(WrongEngineUpsert(
-                    path:,
-                    line: start_line,
-                    name:,
-                    engine:,
-                    tail:,
-                  ))
-                Ok(Nil) ->
-                  case validate_sqlite_numbered_placeholders(engine, tokens) {
-                    Error(indices) ->
-                      Error(SparseNumberedPlaceholders(
-                        path:,
-                        line: start_line,
-                        name:,
-                        indices:,
-                      ))
-                    Ok(Nil) ->
-                      Ok(finalize_ok(
-                        parsed_rev,
-                        name:,
-                        function_name:,
-                        command:,
-                        path:,
-                        tokens:,
-                        macros:,
-                        engine:,
-                      ))
-                  }
-              }
-          }
-        }
-      }
+      use Nil <- result.try(case find_sqlc_macro(tokens) {
+        Ok(macro_name) -> Error(SqlcMacro(path:, line:, name:, macro_name:))
+        Error(Nil) -> Ok(Nil)
+      })
+      use Nil <- result.try(
+        validate_placeholder_syntax(engine, tokens)
+        |> result.map_error(fn(token) {
+          InvalidPlaceholder(path:, line:, name:, engine:, token:)
+        }),
+      )
+      use Nil <- result.try(
+        validate_upsert_tails(engine, tokens)
+        |> result.map_error(fn(tail) {
+          WrongEngineUpsert(path:, line:, name:, engine:, tail:)
+        }),
+      )
+      use Nil <- result.map(
+        validate_sqlite_numbered_placeholders(engine, tokens)
+        |> result.map_error(fn(indices) {
+          SparseNumberedPlaceholders(path:, line:, name:, indices:)
+        }),
+      )
+      finalize_ok(
+        parsed_rev,
+        name:,
+        function_name:,
+        command:,
+        path:,
+        tokens:,
+        macros: list.append(at_macros, expanded_macros),
+        engine:,
+      )
     }
   }
 }
@@ -374,24 +354,16 @@ fn count_parameters_from_tokens(
   engine: model.Engine,
   tokens: List(lexer.Token),
 ) -> Int {
-  let placeholders =
-    tokens
-    |> list.filter_map(fn(token) {
-      case token {
-        lexer.Placeholder(p) -> Ok(p)
-        _ -> Error(Nil)
-      }
-    })
-
   let #(markers, raw) =
-    list.partition(placeholders, fn(p) { is_marker_placeholder(p) })
+    token_utils.extract_placeholders(tokens)
+    |> list.partition(is_marker_placeholder)
 
   // Marker placeholders count as distinct indices. The same marker may
   // appear multiple times (e.g. SQLite's `@name` reused in two positions)
   // but contributes one parameter slot per distinct index.
   let marker_count =
     markers
-    |> list.filter_map(extract_marker_index)
+    |> list.filter_map(placeholder.marker_index)
     |> list.unique
     |> list.length
 
@@ -414,20 +386,7 @@ fn count_parameters_from_tokens(
 }
 
 fn is_marker_placeholder(p: String) -> Bool {
-  string.starts_with(p, "__sqlode_param_")
-  || string.starts_with(p, "__sqlode_slice_")
-}
-
-fn extract_marker_index(p: String) -> Result(Int, Nil) {
-  let body = case p {
-    "__sqlode_param_" <> body | "__sqlode_slice_" <> body -> body
-    _ -> p
-  }
-  let without_suffix = case string.ends_with(body, "__") {
-    True -> string.drop_end(body, 2)
-    False -> body
-  }
-  int.parse(without_suffix)
+  string.starts_with(p, "__sqlode_param_") || placeholder.is_slice_marker(p)
 }
 
 pub fn error_to_string(error: ParseError) -> String {
@@ -517,9 +476,7 @@ fn format_indices(indices: List(Int)) -> String {
 
 fn upsert_hint(engine: model.Engine) -> String {
   case engine {
-    model.PostgreSQL ->
-      "use `ON CONFLICT ... DO UPDATE` or `ON CONFLICT ... DO NOTHING`"
-    model.SQLite ->
+    model.PostgreSQL | model.SQLite ->
       "use `ON CONFLICT ... DO UPDATE` or `ON CONFLICT ... DO NOTHING`"
     model.MySQL -> "use `ON DUPLICATE KEY UPDATE`"
   }
@@ -618,7 +575,7 @@ fn validate_sqlite_numbered_placeholders(
         }
       }
     }
-    _ -> Ok(Nil)
+    model.PostgreSQL | model.MySQL -> Ok(Nil)
   }
 }
 
@@ -653,7 +610,7 @@ fn validate_upsert_tails(
     [lexer.Keyword("on"), lexer.Keyword("conflict"), ..rest] ->
       case engine {
         model.MySQL -> Error("ON CONFLICT")
-        _ -> validate_upsert_tails(engine, rest)
+        model.PostgreSQL | model.SQLite -> validate_upsert_tails(engine, rest)
       }
     [_, ..rest] -> validate_upsert_tails(engine, rest)
   }
@@ -675,7 +632,8 @@ fn expand_at_name_tokens(
 ) -> #(List(lexer.Token), List(model.Macro), Int) {
   case engine {
     model.MySQL -> #(tokens, [], start_idx)
-    _ -> expand_at_loop(engine, tokens, start_idx, dict.new(), [], [])
+    model.PostgreSQL | model.SQLite ->
+      expand_at_loop(engine, tokens, start_idx, dict.new(), [], [])
   }
 }
 
@@ -709,7 +667,7 @@ fn expand_at_loop(
               let placeholder = runtime.param_marker(idx)
               let new_seen = case engine {
                 model.SQLite -> dict.insert(seen, name, idx)
-                _ -> seen
+                model.PostgreSQL | model.MySQL -> seen
               }
               expand_at_loop(
                 engine,
@@ -778,7 +736,8 @@ fn expand_macro_loop(
           )
         Ok(kind) -> {
           // Collect tokens inside parens to extract the argument name
-          let #(arg_tokens, remaining) = collect_macro_arg_tokens(rest, 1, [])
+          let #(arg_tokens, remaining) =
+            token_utils.collect_paren_contents(rest)
           let name = extract_arg_name(arg_tokens)
           let placeholder = case kind {
             "slice" -> runtime.slice_marker(idx)
@@ -839,45 +798,21 @@ fn macro_kind(module_name: String, kind: String) -> Result(String, Nil) {
   }
 }
 
-/// Collect tokens inside macro parens until the matching RParen.
-fn collect_macro_arg_tokens(
-  tokens: List(lexer.Token),
-  depth: Int,
-  acc: List(lexer.Token),
-) -> #(List(lexer.Token), List(lexer.Token)) {
-  case depth <= 0 {
-    True -> #(list.reverse(acc), tokens)
-    False ->
-      case tokens {
-        [] -> #(list.reverse(acc), [])
-        [lexer.LParen, ..rest] ->
-          collect_macro_arg_tokens(rest, depth + 1, [lexer.LParen, ..acc])
-        [lexer.RParen, ..rest] ->
-          case depth == 1 {
-            True -> #(list.reverse(acc), rest)
-            False ->
-              collect_macro_arg_tokens(rest, depth - 1, [lexer.RParen, ..acc])
-          }
-        [token, ..rest] -> collect_macro_arg_tokens(rest, depth, [token, ..acc])
-      }
-  }
-}
-
 /// Extract the argument name from macro arg tokens.
 /// Handles: Ident(name), StringLit(name), QuotedIdent(name).
 fn extract_arg_name(tokens: List(lexer.Token)) -> String {
   case tokens {
-    [lexer.Ident(name)] -> name
-    [lexer.StringLit(value: name, ..)] -> name
-    [lexer.QuotedIdent(name)] -> name
+    [lexer.Ident(name)]
+    | [lexer.StringLit(value: name, ..)]
+    | [lexer.QuotedIdent(name)] -> name
     _ ->
       // Fallback: render tokens to text
       tokens
       |> list.filter_map(fn(t) {
         case t {
-          lexer.Ident(n) -> Ok(n)
-          lexer.StringLit(value: n, ..) -> Ok(n)
-          lexer.QuotedIdent(n) -> Ok(n)
+          lexer.Ident(n)
+          | lexer.StringLit(value: n, ..)
+          | lexer.QuotedIdent(n) -> Ok(n)
           _ -> Error(Nil)
         }
       })

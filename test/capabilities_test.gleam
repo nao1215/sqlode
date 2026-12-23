@@ -33,17 +33,14 @@ or copy the expected output below verbatim:
   }
 }
 
-/// Guard against accidentally dropping a supported capability — the
-/// lists should be non-empty for every category sqlode actually ships.
-/// If a category is genuinely empty (e.g. the macro list after a
-/// sweeping rename), update the capability module alongside the change.
+/// Guard against accidentally dropping a supported capability: a section
+/// with no entries renders as `(none)`, and every category sqlode ships
+/// has at least one. If a category is genuinely empty (e.g. the macro
+/// list after a sweeping rename), update this test alongside the change.
 pub fn supported_categories_are_not_empty_test() {
-  should.be_true(capabilities.supported_engines() != [])
-  should.be_true(capabilities.supported_runtimes() != [])
-  should.be_true(capabilities.supported_type_mappings() != [])
-  should.be_true(capabilities.fully_supported_query_commands() != [])
-  should.be_true(capabilities.supported_macros() != [])
-  should.be_true(capabilities.supported_placeholder_styles() != [])
+  capabilities.manifest_markdown()
+  |> string.contains("(none)")
+  |> should.be_false
 }
 
 /// The Markdown manifest must at least name every category it

@@ -30,11 +30,14 @@ fn table_names_loop(
 ) -> List(String) {
   case tokens {
     [] -> list.reverse(acc)
-    // FROM (subquery) AS alias(...) — covers VALUES, derived tables,
-    // and LATERAL subqueries. The alias names a virtual table that
-    // extract_values_tables or extract_derived_tables is responsible
-    // for registering in the catalog.
-    [lexer.Keyword("from"), lexer.LParen, ..rest] -> {
+    // `FROM (subquery) AS alias(...)`, the same after JOIN, and LATERAL
+    // subqueries after JOIN or a comma. The alias names a virtual table
+    // that extract_values_tables or extract_derived_tables is
+    // responsible for registering in the catalog.
+    [lexer.Keyword("from"), lexer.LParen, ..rest]
+    | [lexer.Keyword("join"), lexer.LParen, ..rest]
+    | [lexer.Keyword("join"), lexer.Keyword("lateral"), lexer.LParen, ..rest]
+    | [lexer.Keyword("lateral"), lexer.LParen, ..rest] -> {
       let remaining = skip_parens(rest, 1)
       case read_subquery_alias(remaining) {
         #(Some(n), after_alias) ->
@@ -42,43 +45,10 @@ fn table_names_loop(
         #(None, _) -> table_names_loop(top_level, remaining, acc)
       }
     }
-    [lexer.Keyword(kw), ..rest]
-      if kw == "from" || kw == "into" || kw == "update"
-    -> {
-      let #(name, remaining) = read_table_name(rest)
-      case name {
-        Some(n) -> table_names_loop(top_level, remaining, [n, ..acc])
-        None -> table_names_loop(top_level, rest, acc)
-      }
-    }
-    // JOIN LATERAL (subquery) AS alias(...) — consume LATERAL before
-    // the paren so the alias is picked up.
-    [lexer.Keyword("join"), lexer.Keyword("lateral"), lexer.LParen, ..rest] -> {
-      let remaining = skip_parens(rest, 1)
-      case read_subquery_alias(remaining) {
-        #(Some(n), after_alias) ->
-          table_names_loop(top_level, after_alias, [n, ..acc])
-        #(None, _) -> table_names_loop(top_level, remaining, acc)
-      }
-    }
-    [lexer.Keyword("join"), lexer.LParen, ..rest] -> {
-      let remaining = skip_parens(rest, 1)
-      case read_subquery_alias(remaining) {
-        #(Some(n), after_alias) ->
-          table_names_loop(top_level, after_alias, [n, ..acc])
-        #(None, _) -> table_names_loop(top_level, remaining, acc)
-      }
-    }
-    // PostgreSQL comma-LATERAL: FROM t1, LATERAL (subquery) AS alias
-    [lexer.Keyword("lateral"), lexer.LParen, ..rest] -> {
-      let remaining = skip_parens(rest, 1)
-      case read_subquery_alias(remaining) {
-        #(Some(n), after_alias) ->
-          table_names_loop(top_level, after_alias, [n, ..acc])
-        #(None, _) -> table_names_loop(top_level, remaining, acc)
-      }
-    }
-    [lexer.Keyword("join"), ..rest] -> {
+    [lexer.Keyword("from"), ..rest]
+    | [lexer.Keyword("into"), ..rest]
+    | [lexer.Keyword("update"), ..rest]
+    | [lexer.Keyword("join"), ..rest] -> {
       let #(name, remaining) = read_table_name(rest)
       case name {
         Some(n) -> table_names_loop(top_level, remaining, [n, ..acc])
@@ -97,23 +67,45 @@ fn table_names_loop(
 pub fn read_subquery_alias(
   tokens: List(lexer.Token),
 ) -> #(Option(String), List(lexer.Token)) {
+  let #(alias, _, rest) = read_alias_with_columns(tokens)
+  #(alias, rest)
+}
+
+/// Like `read_subquery_alias`, but also returns the names in the column
+/// list, which is empty when there is none.
+pub fn read_alias_with_columns(
+  tokens: List(lexer.Token),
+) -> #(Option(String), List(String), List(lexer.Token)) {
   let after_as = case tokens {
     [lexer.Keyword("as"), ..rest] -> rest
     _ -> tokens
   }
   case after_as {
-    [lexer.Ident(name), lexer.LParen, ..rest_after_lp] -> {
-      let #(_, after_cols) = collect_paren_contents(rest_after_lp)
-      #(Some(string.lowercase(name)), after_cols)
+    [lexer.Ident(alias), lexer.LParen, ..rest]
+    | [lexer.QuotedIdent(alias), lexer.LParen, ..rest] -> {
+      let #(columns, after_columns) = collect_paren_contents(rest)
+      #(Some(string.lowercase(alias)), parse_ident_list(columns), after_columns)
     }
-    [lexer.QuotedIdent(name), lexer.LParen, ..rest_after_lp] -> {
-      let #(_, after_cols) = collect_paren_contents(rest_after_lp)
-      #(Some(string.lowercase(name)), after_cols)
-    }
-    [lexer.Ident(name), ..rest] -> #(Some(string.lowercase(name)), rest)
-    [lexer.QuotedIdent(name), ..rest] -> #(Some(string.lowercase(name)), rest)
-    _ -> #(None, after_as)
+    [lexer.Ident(alias), ..rest] | [lexer.QuotedIdent(alias), ..rest] -> #(
+      Some(string.lowercase(alias)),
+      [],
+      rest,
+    )
+    _ -> #(None, [], after_as)
   }
+}
+
+/// The lowercased names of a comma-separated identifier list. Items
+/// that are not a single identifier are skipped.
+pub fn parse_ident_list(tokens: List(lexer.Token)) -> List(String) {
+  split_on_commas(tokens)
+  |> list.filter_map(fn(group) {
+    case group {
+      [lexer.Ident(name)] | [lexer.QuotedIdent(name)] ->
+        Ok(string.lowercase(name))
+      _ -> Error(Nil)
+    }
+  })
 }
 
 /// Read a table name from the current token position, handling schema-qualified
@@ -122,12 +114,9 @@ pub fn read_table_name(
   tokens: List(lexer.Token),
 ) -> #(Option(String), List(lexer.Token)) {
   case tokens {
-    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), ..rest] -> #(
-      Some(string.lowercase(name)),
-      rest,
-    )
-    [lexer.Ident(name), ..rest] -> #(Some(string.lowercase(name)), rest)
-    [lexer.QuotedIdent(name), ..rest] -> #(Some(string.lowercase(name)), rest)
+    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), ..rest]
+    | [lexer.Ident(name), ..rest]
+    | [lexer.QuotedIdent(name), ..rest] -> #(Some(string.lowercase(name)), rest)
     [lexer.LParen, ..rest] -> {
       let remaining = skip_parens(rest, 1)
       #(None, remaining)
@@ -203,28 +192,40 @@ pub fn extract_placeholders(tokens: List(lexer.Token)) -> List(String) {
 pub fn collect_paren_contents(
   tokens: List(lexer.Token),
 ) -> #(List(lexer.Token), List(lexer.Token)) {
-  collect_paren_loop(tokens, 1, [])
+  collect_group(tokens, lexer.LParen, lexer.RParen)
 }
 
-fn collect_paren_loop(
+/// Collect tokens up to the `closing` token that matches an `opening`
+/// token already read. Returns the tokens inside and those after it.
+pub fn collect_group(
   tokens: List(lexer.Token),
+  opening: lexer.Token,
+  closing: lexer.Token,
+) -> #(List(lexer.Token), List(lexer.Token)) {
+  collect_group_loop(tokens, opening, closing, 1, [])
+}
+
+fn collect_group_loop(
+  tokens: List(lexer.Token),
+  opening: lexer.Token,
+  closing: lexer.Token,
   depth: Int,
   acc: List(lexer.Token),
 ) -> #(List(lexer.Token), List(lexer.Token)) {
-  case depth <= 0 {
-    True -> #(list.reverse(acc), tokens)
-    False ->
-      case tokens {
-        [] -> #(list.reverse(acc), [])
-        [lexer.LParen, ..rest] ->
-          collect_paren_loop(rest, depth + 1, [lexer.LParen, ..acc])
-        [lexer.RParen, ..rest] ->
-          case depth == 1 {
-            True -> #(list.reverse(acc), rest)
-            False -> collect_paren_loop(rest, depth - 1, [lexer.RParen, ..acc])
-          }
-        [token, ..rest] -> collect_paren_loop(rest, depth, [token, ..acc])
+  case tokens {
+    [] -> #(list.reverse(acc), [])
+    [token, ..rest] if token == closing && depth == 1 -> #(
+      list.reverse(acc),
+      rest,
+    )
+    [token, ..rest] -> {
+      let depth = case token == opening, token == closing {
+        True, _ -> depth + 1
+        False, True -> depth - 1
+        False, False -> depth
       }
+      collect_group_loop(rest, opening, closing, depth, [token, ..acc])
+    }
   }
 }
 
@@ -272,19 +273,15 @@ type InsertParts {
 
 /// Find INSERT INTO table (columns) VALUES (values) structure in tokens.
 fn find_insert_parts(tokens: List(lexer.Token)) -> Option(InsertParts) {
-  find_insert_loop(tokens)
-}
-
-fn find_insert_loop(tokens: List(lexer.Token)) -> Option(InsertParts) {
   case tokens {
     [] -> None
     [lexer.Keyword("insert"), ..rest] ->
       case strip_insert_or_action(rest) {
         [lexer.Keyword("into"), ..after_into] ->
           parse_insert_after_into(after_into)
-        _ -> find_insert_loop(rest)
+        _ -> find_insert_parts(rest)
       }
-    [_, ..rest] -> find_insert_loop(rest)
+    [_, ..rest] -> find_insert_parts(rest)
   }
 }
 
@@ -332,8 +329,7 @@ fn parse_insert_after_into(tokens: List(lexer.Token)) -> Option(InsertParts) {
             split_on_commas(col_tokens)
             |> list.filter_map(fn(group) {
               case group {
-                [lexer.Ident(name)] -> Ok(naming.normalize_identifier(name))
-                [lexer.QuotedIdent(name)] ->
+                [lexer.Ident(name)] | [lexer.QuotedIdent(name)] ->
                   Ok(naming.normalize_identifier(name))
                 _ -> Error(Nil)
               }
@@ -378,49 +374,56 @@ pub type EqualityMatch {
   )
 }
 
+/// The match for `[table.]column <op> placeholder`, with the names in
+/// the form the catalog holds them.
+pub fn column_match(
+  table: Option(String),
+  column: String,
+  placeholder: String,
+) -> EqualityMatch {
+  EqualityMatch(
+    column_name: naming.normalize_identifier(column),
+    table_qualifier: option.map(table, string.lowercase),
+    placeholder:,
+  )
+}
+
 /// Find all column [op] placeholder patterns in tokens.
 pub fn find_equality_patterns(
   tokens: List(lexer.Token),
 ) -> List(EqualityMatch) {
-  find_equality_loop(tokens, [])
+  find_operator_loop(tokens, is_equality_token, [])
   |> list.reverse
 }
 
-fn find_equality_loop(
+fn find_operator_loop(
   tokens: List(lexer.Token),
+  is_operator: fn(lexer.Token) -> Bool,
   acc: List(EqualityMatch),
 ) -> List(EqualityMatch) {
   case tokens {
     [] -> acc
     // table.column <op> placeholder
     [lexer.Ident(t), lexer.Dot, column, op, lexer.Placeholder(p), ..rest] ->
-      case column_token_name(column), is_equality_token(op) {
+      case column_token_name(column), is_operator(op) {
         Some(c), True ->
-          find_equality_loop(rest, [
-            EqualityMatch(
-              column_name: naming.normalize_identifier(c),
-              table_qualifier: Some(string.lowercase(t)),
-              placeholder: p,
-            ),
+          find_operator_loop(rest, is_operator, [
+            column_match(Some(t), c, p),
             ..acc
           ])
-        _, _ -> find_equality_loop(list.drop(tokens, 1), acc)
+        _, _ -> find_operator_loop(list.drop(tokens, 1), is_operator, acc)
       }
     // column <op> placeholder
     [column, op, lexer.Placeholder(p), ..rest] ->
-      case column_token_name(column), is_equality_token(op) {
+      case column_token_name(column), is_operator(op) {
         Some(c), True ->
-          find_equality_loop(rest, [
-            EqualityMatch(
-              column_name: naming.normalize_identifier(c),
-              table_qualifier: None,
-              placeholder: p,
-            ),
+          find_operator_loop(rest, is_operator, [
+            column_match(None, c, p),
             ..acc
           ])
-        _, _ -> find_equality_loop(list.drop(tokens, 1), acc)
+        _, _ -> find_operator_loop(list.drop(tokens, 1), is_operator, acc)
       }
-    [_, ..rest] -> find_equality_loop(rest, acc)
+    [_, ..rest] -> find_operator_loop(rest, is_operator, acc)
   }
 }
 
@@ -461,44 +464,8 @@ pub fn is_boolean_operator(op: String) -> Bool {
 pub fn find_arithmetic_patterns(
   tokens: List(lexer.Token),
 ) -> List(EqualityMatch) {
-  find_arithmetic_loop(tokens, [])
+  find_operator_loop(tokens, is_arithmetic_token, [])
   |> list.reverse
-}
-
-fn find_arithmetic_loop(
-  tokens: List(lexer.Token),
-  acc: List(EqualityMatch),
-) -> List(EqualityMatch) {
-  case tokens {
-    [] -> acc
-    [lexer.Ident(t), lexer.Dot, column, op, lexer.Placeholder(p), ..rest] ->
-      case column_token_name(column), is_arithmetic_token(op) {
-        Some(c), True ->
-          find_arithmetic_loop(rest, [
-            EqualityMatch(
-              column_name: naming.normalize_identifier(c),
-              table_qualifier: Some(string.lowercase(t)),
-              placeholder: p,
-            ),
-            ..acc
-          ])
-        _, _ -> find_arithmetic_loop(list.drop(tokens, 1), acc)
-      }
-    [column, op, lexer.Placeholder(p), ..rest] ->
-      case column_token_name(column), is_arithmetic_token(op) {
-        Some(c), True ->
-          find_arithmetic_loop(rest, [
-            EqualityMatch(
-              column_name: naming.normalize_identifier(c),
-              table_qualifier: None,
-              placeholder: p,
-            ),
-            ..acc
-          ])
-        _, _ -> find_arithmetic_loop(list.drop(tokens, 1), acc)
-      }
-    [_, ..rest] -> find_arithmetic_loop(rest, acc)
-  }
 }
 
 fn column_token_name(token: lexer.Token) -> Option(String) {
@@ -551,15 +518,7 @@ fn find_quantified_loop(
       ..rest
     ]
       if q == "any" || q == "all" || q == "some"
-    ->
-      find_quantified_loop(rest, [
-        EqualityMatch(
-          column_name: naming.normalize_identifier(c),
-          table_qualifier: Some(string.lowercase(t)),
-          placeholder: p,
-        ),
-        ..acc
-      ])
+    -> find_quantified_loop(rest, [column_match(Some(t), c, p), ..acc])
     // col <op> ANY|ALL|SOME ( placeholder )
     [
       lexer.Ident(c),
@@ -571,15 +530,7 @@ fn find_quantified_loop(
       ..rest
     ]
       if q == "any" || q == "all" || q == "some"
-    ->
-      find_quantified_loop(rest, [
-        EqualityMatch(
-          column_name: naming.normalize_identifier(c),
-          table_qualifier: None,
-          placeholder: p,
-        ),
-        ..acc
-      ])
+    -> find_quantified_loop(rest, [column_match(None, c, p), ..acc])
     [_, ..rest] -> find_quantified_loop(rest, acc)
   }
 }
@@ -601,15 +552,7 @@ fn find_in_loop(
       lexer.Placeholder(p),
       lexer.RParen,
       ..rest
-    ] ->
-      find_in_loop(rest, [
-        EqualityMatch(
-          column_name: naming.normalize_identifier(c),
-          table_qualifier: Some(string.lowercase(t)),
-          placeholder: p,
-        ),
-        ..acc
-      ])
+    ] -> find_in_loop(rest, [column_match(Some(t), c, p), ..acc])
 
     // column IN (placeholder)
     [
@@ -621,15 +564,7 @@ fn find_in_loop(
       ..rest
     ] ->
       case column_token_name(column) {
-        Some(c) ->
-          find_in_loop(rest, [
-            EqualityMatch(
-              column_name: naming.normalize_identifier(c),
-              table_qualifier: None,
-              placeholder: p,
-            ),
-            ..acc
-          ])
+        Some(c) -> find_in_loop(rest, [column_match(None, c, p), ..acc])
         None -> find_in_loop(list.drop(tokens, 1), acc)
       }
 
@@ -658,20 +593,13 @@ fn find_type_cast_loop(
   case tokens {
     [] -> acc
 
-    // $N::type_name, $N::type_name[]
-    [lexer.Placeholder(p), lexer.Operator("::"), lexer.Ident(t), ..rest] -> {
+    // $N::type, $N::type[]. A type such as `int` or `date` is an
+    // identifier or a keyword depending on the lexer's keyword list.
+    [lexer.Placeholder(p), lexer.Operator("::"), lexer.Ident(t), ..rest]
+    | [lexer.Placeholder(p), lexer.Operator("::"), lexer.Keyword(t), ..rest] -> {
       let #(suffix, rest) = read_array_suffix(rest)
       find_type_cast_loop(rest, [
         TypeCast(placeholder: p, cast_type: string.lowercase(t) <> suffix),
-        ..acc
-      ])
-    }
-
-    // $N::keyword (e.g. $1::int where int is a keyword), $N::int[]
-    [lexer.Placeholder(p), lexer.Operator("::"), lexer.Keyword(t), ..rest] -> {
-      let #(suffix, rest) = read_array_suffix(rest)
-      find_type_cast_loop(rest, [
-        TypeCast(placeholder: p, cast_type: t <> suffix),
         ..acc
       ])
     }
@@ -758,9 +686,8 @@ fn parse_select_items(tokens: List(lexer.Token)) -> List(query_ir.SelectItem) {
 
 fn extract_alias_from_item(tokens: List(lexer.Token)) -> Option(String) {
   case list.reverse(tokens) {
-    [lexer.Ident(name), lexer.Keyword("as"), ..] ->
-      Some(naming.normalize_identifier(name))
-    [lexer.QuotedIdent(name), lexer.Keyword("as"), ..] ->
+    [lexer.Ident(name), lexer.Keyword("as"), ..]
+    | [lexer.QuotedIdent(name), lexer.Keyword("as"), ..] ->
       Some(naming.normalize_identifier(name))
     _ -> None
   }
@@ -789,18 +716,12 @@ fn parse_from_items(tokens: List(lexer.Token)) -> List(query_ir.FromItem) {
   let groups = split_on_commas(tokens)
   list.filter_map(groups, fn(group) {
     case group {
-      [lexer.Ident(name)] ->
+      [lexer.Ident(name)]
+      | [lexer.QuotedIdent(name)]
+      | [lexer.Ident(_), lexer.Dot, lexer.Ident(name)] ->
         Ok(query_ir.TableRef(name: string.lowercase(name), alias: None))
-      [lexer.QuotedIdent(name)] ->
-        Ok(query_ir.TableRef(name: string.lowercase(name), alias: None))
-      [lexer.Ident(_schema), lexer.Dot, lexer.Ident(name)] ->
-        Ok(query_ir.TableRef(name: string.lowercase(name), alias: None))
-      [lexer.Ident(name), lexer.Keyword("as"), lexer.Ident(a)] ->
-        Ok(query_ir.TableRef(
-          name: string.lowercase(name),
-          alias: Some(string.lowercase(a)),
-        ))
-      [lexer.Ident(name), lexer.Ident(a)] ->
+      [lexer.Ident(name), lexer.Keyword("as"), lexer.Ident(a)]
+      | [lexer.Ident(name), lexer.Ident(a)] ->
         Ok(query_ir.TableRef(
           name: string.lowercase(name),
           alias: Some(string.lowercase(a)),
@@ -832,22 +753,14 @@ fn parse_joins_loop(
       || kw == "full"
       || kw == "natural"
     -> {
-      let after_join_kw = skip_join_keywords(rest)
-      case after_join_kw {
-        [lexer.Keyword("join"), ..after_join] -> {
-          let #(clause, remaining) = parse_single_join(after_join)
-          case clause {
-            Some(j) -> parse_joins_loop(remaining, [j, ..acc])
-            None -> parse_joins_loop(remaining, acc)
-          }
-        }
-        _ -> {
-          let #(clause, remaining) = parse_single_join(after_join_kw)
-          case clause {
-            Some(j) -> parse_joins_loop(remaining, [j, ..acc])
-            None -> parse_joins_loop(remaining, acc)
-          }
-        }
+      let after_join = case skip_join_keywords(rest) {
+        [lexer.Keyword("join"), ..after_join] -> after_join
+        after_qualifiers -> after_qualifiers
+      }
+      let #(clause, remaining) = parse_single_join(after_join)
+      case clause {
+        Some(j) -> parse_joins_loop(remaining, [j, ..acc])
+        None -> parse_joins_loop(remaining, acc)
       }
     }
     _ -> #(list.reverse(acc), tokens)
@@ -896,11 +809,8 @@ fn read_optional_alias(
   tokens: List(lexer.Token),
 ) -> #(Option(String), List(lexer.Token)) {
   case tokens {
-    [lexer.Keyword("as"), lexer.Ident(a), ..rest] -> #(
-      Some(string.lowercase(a)),
-      rest,
-    )
-    [lexer.Keyword("as"), lexer.QuotedIdent(a), ..rest] -> #(
+    [lexer.Keyword("as"), lexer.Ident(a), ..rest]
+    | [lexer.Keyword("as"), lexer.QuotedIdent(a), ..rest] -> #(
       Some(string.lowercase(a)),
       rest,
     )
@@ -964,7 +874,9 @@ fn structure_delete(tokens: List(lexer.Token)) -> query_ir.SqlStatement {
 // --- Clause extraction helpers ---
 
 /// Collect tokens until one of the stop keywords is found at depth 0.
-fn collect_until_keyword(
+/// Returns the collected tokens and the rest, which starts with the
+/// stop keyword.
+pub fn collect_until_keyword(
   tokens: List(lexer.Token),
   stop_keywords: List(String),
 ) -> #(List(lexer.Token), List(lexer.Token)) {
@@ -979,15 +891,10 @@ fn collect_until_kw_loop(
 ) -> #(List(lexer.Token), List(lexer.Token)) {
   case tokens {
     [] -> #(list.reverse(acc), [])
-    [lexer.Keyword(kw), ..] if depth == 0 ->
+    [lexer.Keyword(kw) as t, ..rest] if depth == 0 ->
       case list.contains(stop_keywords, kw) {
         True -> #(list.reverse(acc), tokens)
-        False ->
-          case tokens {
-            [t, ..rest] ->
-              collect_until_kw_loop(rest, stop_keywords, depth, [t, ..acc])
-            _ -> #(list.reverse(acc), [])
-          }
+        False -> collect_until_kw_loop(rest, stop_keywords, depth, [t, ..acc])
       }
     [lexer.LParen, ..rest] ->
       collect_until_kw_loop(rest, stop_keywords, depth + 1, [

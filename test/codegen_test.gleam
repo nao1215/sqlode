@@ -1732,3 +1732,37 @@ fn expand(
     )
   runtime.prepare(query, Nil).0
 }
+
+/// Only a command that returns rows, with at least one column, gets a
+/// row type and a decoder.
+pub fn has_result_columns_needs_rows_and_columns_test() {
+  let query = fn(command, result_columns) {
+    model.AnalyzedQuery(
+      base: model.ParsedQuery(
+        name: "Q",
+        function_name: "q",
+        command: model.Command(command),
+        sql: "",
+        source_path: "q.sql",
+        param_count: 0,
+        macros: [],
+      ),
+      params: [],
+      result_columns:,
+    )
+  }
+  let column =
+    model.ScalarResult(model.ResultColumn(
+      name: "status",
+      scalar_type: model.EnumType("status"),
+      nullable: False,
+      source_table: None,
+    ))
+  common.has_result_columns(query(runtime.One, [column])) |> should.be_true
+  common.has_result_columns(query(runtime.One, [])) |> should.be_false
+  common.has_result_columns(query(runtime.Exec, [column])) |> should.be_false
+  // An enum in a result column needs the models module even when no
+  // parameter has one.
+  common.queries_have_enums([query(runtime.One, [column])]) |> should.be_true
+  common.queries_have_enums([query(runtime.One, [])]) |> should.be_false
+}

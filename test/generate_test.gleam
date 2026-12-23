@@ -1892,17 +1892,20 @@ fn cleanup_resolve() {
 
 pub fn run_resolves_paths_relative_to_config_dir_test() {
   cleanup_resolve()
-  let assert Ok(files) =
-    generate.run("test/fixtures/subdir/sqlode_relative.yaml").result
+  let result = generate.run("test/fixtures/subdir/sqlode_relative.yaml").result
+  let models = simplifile.read(resolve_out <> "/models.gleam")
+  // The output is a package module under src/. Remove it before the
+  // assertions: left behind by a failure, code that does not compile
+  // would break every later build of the project.
+  cleanup_resolve()
 
   // schema and queries are resolved relative to config dir (test/fixtures/subdir/)
   // so ../schema.sql and ../query.sql resolve to test/fixtures/schema.sql etc.
+  let assert Ok(files) = result
   list.length(files) |> should.equal(3)
 
-  let assert Ok(models) = simplifile.read(resolve_out <> "/models.gleam")
+  let assert Ok(models) = models
   string.contains(models, "Author") |> should.be_true()
-
-  cleanup_resolve()
 }
 
 pub fn invalid_out_path_rejected_test() {
@@ -2972,4 +2975,52 @@ fn result_is_ok(result: Result(a, b)) -> Bool {
     Ok(_) -> True
     Error(_) -> False
   }
+}
+
+/// Every query takes a parameter, so all the imports and the static SQL
+/// of `all()` depend on it.
+pub fn queries_with_parameters_only_test() {
+  let assert Ok(_) =
+    generate_inline(
+      model.SQLite,
+      model.Native,
+      authors_books,
+      "-- name: Rename :exec\nUPDATE authors SET name = sqlode.arg(name) WHERE id = sqlode.arg(id);",
+    )
+  let queries = read_inline("queries.gleam")
+  string.contains(queries, "/params\n") |> should.be_true
+  string.contains(queries, "set name = ?1 where id = ?2") |> should.be_true
+  read_inline("params.gleam")
+  |> string.contains("pub fn rename_values")
+  |> should.be_true
+  read_inline("sqlight_adapter.gleam")
+  |> string.contains("/params\n")
+  |> should.be_true
+}
+
+/// A row that has the columns of a table but not its names or
+/// nullability is its own type, not an alias of the table's.
+pub fn row_type_is_an_alias_only_for_the_same_columns_test() {
+  let assert Ok(_) =
+    generate_inline(
+      model.SQLite,
+      model.Raw,
+      "CREATE TABLE a (id INT NOT NULL, n INT NOT NULL);
+CREATE TABLE b (id INT NOT NULL);",
+      "-- name: Same :many
+SELECT id, n FROM a;
+
+-- name: Renamed :many
+SELECT id, n AS m FROM a;
+
+-- name: Outer :many
+SELECT a.id, a.n FROM b LEFT JOIN a ON a.id = b.id;",
+    )
+  let models = read_inline("models.gleam")
+  let is_alias = fn(name) {
+    string.contains(models, "pub type " <> name <> "Row =\n")
+  }
+  is_alias("Same") |> should.be_true
+  is_alias("Renamed") |> should.be_false
+  is_alias("Outer") |> should.be_false
 }

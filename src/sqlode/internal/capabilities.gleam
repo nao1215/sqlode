@@ -20,22 +20,22 @@ import gleam/result
 import gleam/string
 import sqlode/internal/model
 
-pub fn supported_engines() -> List(model.Engine) {
+fn supported_engines() -> List(model.Engine) {
   [model.PostgreSQL, model.MySQL, model.SQLite]
 }
 
-pub fn supported_runtimes() -> List(model.Runtime) {
+fn supported_runtimes() -> List(model.Runtime) {
   [model.Raw, model.Native]
 }
 
-pub fn supported_type_mappings() -> List(model.TypeMapping) {
+fn supported_type_mappings() -> List(model.TypeMapping) {
   [model.StringMapping, model.RichMapping, model.StrongMapping]
 }
 
 /// Query annotations that are fully supported end-to-end: parsing,
 /// analysis, and code generation all complete without the
 /// `validate_unsupported_annotations` guard rejecting them.
-pub fn fully_supported_query_commands() -> List(model.Annotation) {
+fn fully_supported_query_commands() -> List(model.Annotation) {
   list.filter(model.annotations(), fn(annotation) {
     result.is_ok(model.generated_command(annotation))
   })
@@ -52,13 +52,13 @@ fn planned_query_commands() -> List(model.Annotation) {
 
 /// Macro helpers sqlode recognises inside query files. Emitted names
 /// include the `sqlode.` prefix that appears in user SQL.
-pub fn supported_macros() -> List(String) {
+fn supported_macros() -> List(String) {
   ["sqlode.arg", "sqlode.narg", "sqlode.slice", "sqlode.embed"]
 }
 
 /// Placeholder styles emitted for the three engines sqlode targets.
 /// Derived from `model.placeholder_style`, which the generator uses.
-pub fn supported_placeholder_styles() -> List(#(model.Engine, String)) {
+fn supported_placeholder_styles() -> List(#(model.Engine, String)) {
   list.map([model.PostgreSQL, model.MySQL, model.SQLite], fn(engine) {
     #(engine, model.placeholder_style_name(model.placeholder_style(engine)))
   })
@@ -76,8 +76,7 @@ type EngineSupport {
     raw: Bool,
     native: Bool,
     /// Hex package name imported by the generated native adapter, or
-    /// `"—"` when no native runtime is supported. Avoids dragging
-    /// `gleam/option` into the public API for a single field.
+    /// `"—"` when no native runtime is supported.
     native_driver: String,
   )
 }

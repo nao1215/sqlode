@@ -14,6 +14,7 @@ import gleam/result
 import gleam/string
 import sqlode/internal/lexer
 import sqlode/internal/model
+import sqlode/internal/query_analyzer/placeholder
 import sqlode/internal/query_ir
 import sqlode/runtime
 
@@ -126,7 +127,7 @@ pub fn validate_array_engine_support(
 ) -> Result(Nil, ValidationError) {
   case engine {
     model.PostgreSQL -> Ok(Nil)
-    _ -> {
+    model.MySQL | model.SQLite -> {
       let engine_name = model.engine_to_string(engine)
       let has_array_param = fn(q: model.AnalyzedQuery) {
         list.any(q.params, fn(p) {
@@ -173,9 +174,7 @@ fn slice_inside_quantifier(tokens: List(lexer.Token)) -> Bool {
     [] -> False
     [lexer.Keyword(quantifier), lexer.LParen, lexer.Placeholder(marker), ..rest]
       if quantifier == "any" || quantifier == "all" || quantifier == "some"
-    ->
-      string.starts_with(marker, "__sqlode_slice_")
-      || slice_inside_quantifier(rest)
+    -> placeholder.is_slice_marker(marker) || slice_inside_quantifier(rest)
     [_, ..rest] -> slice_inside_quantifier(rest)
   }
 }

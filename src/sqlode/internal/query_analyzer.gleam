@@ -20,12 +20,11 @@ pub fn analyze_queries(
   naming_ctx: naming.NamingContext,
   queries: List(query_ir.TokenizedQuery),
 ) -> Result(List(model.AnalyzedQuery), context.AnalysisError) {
-  let ctx = context.new(naming_ctx)
-  list.try_map(queries, analyze_query(ctx, engine, catalog, _))
+  list.try_map(queries, analyze_query(naming_ctx, engine, catalog, _))
 }
 
 fn analyze_query(
-  ctx: context.AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   engine: model.Engine,
   catalog: model.Catalog,
   tokenized: query_ir.TokenizedQuery,
@@ -55,9 +54,9 @@ fn analyze_query(
       add_virtual_tables_from_stmt(query.name, stmt, tokens, catalog)
   })
 
-  let occurrences = placeholder.extract(ctx, engine, tokens)
+  let occurrences = placeholder.extract(naming_ctx, engine, tokens)
   use params <- result.try(build_params(
-    ctx,
+    naming_ctx,
     engine,
     query,
     tokens,
@@ -172,7 +171,7 @@ fn rewrite_embed_sql(
 }
 
 fn build_params(
-  ctx: context.AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   engine: model.Engine,
   query: model.ParsedQuery,
   tokens: List(lexer.Token),
@@ -268,20 +267,20 @@ fn build_params(
           None -> False
         }
         #(
-          naming.to_snake_case(ctx.naming, name),
+          naming.to_snake_case(naming_ctx, name),
           inferred_type,
           nullable,
           False,
         )
       }
       Some(model.MacroNarg(name:, ..)) -> #(
-        naming.to_snake_case(ctx.naming, name),
+        naming.to_snake_case(naming_ctx, name),
         inferred_type,
         True,
         False,
       )
       Some(model.MacroSlice(name:, ..)) -> #(
-        naming.to_snake_case(ctx.naming, name),
+        naming.to_snake_case(naming_ctx, name),
         inferred_type,
         False,
         True,
@@ -289,7 +288,7 @@ fn build_params(
       None ->
         case inferred {
           Some(column) -> #(
-            naming.to_snake_case(ctx.naming, column.name),
+            naming.to_snake_case(naming_ctx, column.name),
             column.scalar_type,
             column.nullable,
             False,

@@ -134,7 +134,7 @@ fn do_tokenize(
               do_tokenize(remaining, engine, acc)
             }
             // PostgreSQL JSON path operators: #>> (text), #> (json)
-            _ ->
+            model.PostgreSQL | model.SQLite ->
               case rest {
                 [">", ">", ..after] ->
                   do_tokenize(after, engine, [Operator("#>>"), ..acc])
@@ -177,7 +177,7 @@ fn do_tokenize(
                   do_tokenize(remaining, engine, [token, ..acc])
                 }
               }
-            _ -> {
+            model.MySQL | model.SQLite -> {
               // SQLite $name placeholder
               let #(token, remaining) = read_placeholder_or_ident(["$", ..rest])
               do_tokenize(remaining, engine, [token, ..acc])
@@ -195,7 +195,7 @@ fn do_tokenize(
                 ..acc
               ])
             }
-            _ -> {
+            model.PostgreSQL | model.SQLite -> {
               let #(content, remaining) =
                 read_quoted(rest, "\"", QuoteDoubling, [])
               do_tokenize(remaining, engine, [QuotedIdent(content), ..acc])
@@ -216,7 +216,7 @@ fn do_tokenize(
                 read_quoted(rest, "]", QuoteDoubling, [])
               do_tokenize(remaining, engine, [QuotedIdent(content), ..acc])
             }
-            _ -> {
+            model.PostgreSQL | model.MySQL -> {
               let #(op, remaining) = read_operator([g, ..rest])
               do_tokenize(remaining, engine, [Operator(op), ..acc])
             }
@@ -264,12 +264,13 @@ fn do_tokenize(
                     True -> do_tokenize(rest, engine, [Operator("?"), ..acc])
                     False -> {
                       let #(ph, remaining) =
-                        read_placeholder_question(rest, [g])
+                        read_while(rest, [g], char_utils.is_digit)
                       do_tokenize(remaining, engine, [Placeholder(ph), ..acc])
                     }
                   }
                 _, _ -> {
-                  let #(ph, remaining) = read_placeholder_question(rest, [g])
+                  let #(ph, remaining) =
+                    read_while(rest, [g], char_utils.is_digit)
                   do_tokenize(remaining, engine, [Placeholder(ph), ..acc])
                 }
               }
@@ -282,7 +283,8 @@ fn do_tokenize(
             [next, ..] ->
               case char_utils.is_alpha_or_underscore(next) {
                 True -> {
-                  let #(ph, remaining) = read_word(rest, [g])
+                  let #(ph, remaining) =
+                    read_while(rest, [g], char_utils.is_alnum_or_underscore)
                   do_tokenize(remaining, engine, [Placeholder(ph), ..acc])
                 }
                 False -> do_tokenize(rest, engine, [Operator(":"), ..acc])
@@ -297,7 +299,8 @@ fn do_tokenize(
             [next, ..] ->
               case char_utils.is_alpha_or_underscore(next) {
                 True -> {
-                  let #(ph, remaining) = read_word(rest, [g])
+                  let #(ph, remaining) =
+                    read_while(rest, [g], char_utils.is_alnum_or_underscore)
                   do_tokenize(remaining, engine, [Placeholder(ph), ..acc])
                 }
                 False -> do_tokenize(rest, engine, [Operator("@"), ..acc])
@@ -315,7 +318,8 @@ fn do_tokenize(
                 // numeric token so downstream sees one NumberLit, not
                 // 0 followed by an identifier.
                 "0", [x, ..hex_rest] if x == "x" || x == "X" -> {
-                  let #(digits, remaining) = read_hex_digits(hex_rest, [])
+                  let #(digits, remaining) =
+                    read_while(hex_rest, [], is_hex_digit)
                   do_tokenize(remaining, engine, [
                     NumberLit("0" <> x <> digits),
                     ..acc
@@ -340,7 +344,8 @@ fn do_tokenize(
                       ])
                     }
                     option.None -> {
-                      let #(word, remaining) = read_word(rest, [g])
+                      let #(word, remaining) =
+                        read_while(rest, [g], char_utils.is_alnum_or_underscore)
                       let token = classify_word(word)
                       do_tokenize(remaining, engine, [token, ..acc])
                     }
@@ -533,20 +538,6 @@ fn detect_string_literal_prefix(
   }
 }
 
-fn read_hex_digits(
-  input: List(String),
-  acc: List(String),
-) -> #(String, List(String)) {
-  case input {
-    [g, ..rest] ->
-      case is_hex_digit(g) {
-        True -> read_hex_digits(rest, [g, ..acc])
-        False -> #(acc |> list.reverse |> string.concat, input)
-      }
-    [] -> #(acc |> list.reverse |> string.concat, [])
-  }
-}
-
 fn is_hex_digit(g: String) -> Bool {
   case g {
     "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" -> True
@@ -558,18 +549,15 @@ fn is_hex_digit(g: String) -> Bool {
 
 // --- Word/identifier helpers ---
 
-fn read_word(
+/// Read the graphemes that `keep` accepts, after the ones already in
+/// `acc` (last first).
+fn read_while(
   input: List(String),
   acc: List(String),
+  keep: fn(String) -> Bool,
 ) -> #(String, List(String)) {
-  case input {
-    [g, ..rest] ->
-      case char_utils.is_alnum_or_underscore(g) {
-        True -> read_word(rest, [g, ..acc])
-        False -> #(acc |> list.reverse |> string.concat, input)
-      }
-    [] -> #(acc |> list.reverse |> string.concat, [])
-  }
+  let #(kept, remaining) = list.split_while(input, keep)
+  #(acc |> list.reverse |> list.append(kept) |> string.concat, remaining)
 }
 
 fn classify_word(word: String) -> Token {
@@ -767,15 +755,8 @@ fn read_number(
           case g == "e" || g == "E" {
             True ->
               case rest {
-                ["+", ..] | ["-", ..] ->
-                  read_number(list.drop(rest, 1), [
-                    case rest {
-                      [s, ..] -> s
-                      _ -> ""
-                    },
-                    g,
-                    ..acc
-                  ])
+                ["+" as sign, ..after_sign] | ["-" as sign, ..after_sign] ->
+                  read_number(after_sign, [sign, g, ..acc])
                 _ -> read_number(rest, [g, ..acc])
               }
             False -> #(acc |> list.reverse |> string.concat, input)
@@ -790,24 +771,11 @@ fn read_number(
 fn read_placeholder_or_ident(input: List(String)) -> #(Token, List(String)) {
   case input {
     ["$", ..rest] -> {
-      let #(word, remaining) = read_word(rest, ["$"])
+      let #(word, remaining) =
+        read_while(rest, ["$"], char_utils.is_alnum_or_underscore)
       #(Placeholder(word), remaining)
     }
     _ -> #(Operator("$"), input)
-  }
-}
-
-fn read_placeholder_question(
-  input: List(String),
-  acc: List(String),
-) -> #(String, List(String)) {
-  case input {
-    [g, ..rest] ->
-      case char_utils.is_digit(g) {
-        True -> read_placeholder_question(rest, [g, ..acc])
-        False -> #(acc |> list.reverse |> string.concat, input)
-      }
-    [] -> #(acc |> list.reverse |> string.concat, [])
   }
 }
 

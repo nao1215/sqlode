@@ -7,20 +7,20 @@ import sqlode/internal/char_utils
 import sqlode/internal/lexer
 import sqlode/internal/model
 import sqlode/internal/naming
-import sqlode/internal/query_analyzer/context.{type AnalyzerContext}
 import sqlode/internal/query_analyzer/token_utils
+import sqlode/runtime
 
 pub type PlaceholderOccurrence {
   PlaceholderOccurrence(index: Int, token: String, default_name: String)
 }
 
 pub fn extract(
-  ctx: AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   engine: model.Engine,
   tokens: List(lexer.Token),
 ) -> List(PlaceholderOccurrence) {
   let placeholder_tokens = token_utils.extract_placeholders(tokens)
-  build_occurrences(ctx, engine, placeholder_tokens, 1, dict.new(), [])
+  build_occurrences(naming_ctx, engine, placeholder_tokens, 1, dict.new(), [])
 }
 
 pub fn unique(
@@ -57,10 +57,9 @@ pub fn number_tokens(
       let #(out, remaining) = acc
       case token, remaining {
         lexer.Placeholder(raw), [occurrence, ..rest] -> {
-          let marker = case string.starts_with(raw, "__sqlode_slice_") {
+          let marker = case is_slice_marker(raw) {
             True -> raw
-            False ->
-              "__sqlode_param_" <> int.to_string(occurrence.index) <> "__"
+            False -> runtime.param_marker(occurrence.index)
           }
           #([lexer.Placeholder(marker), ..out], rest)
         }
@@ -73,10 +72,8 @@ pub fn number_tokens(
 /// The index a placeholder token stands for: the number inside an
 /// internal marker, the `N` of a PostgreSQL `$N`, or else `occurrence`.
 pub fn index_of(engine: model.Engine, token: String, occurrence: Int) -> Int {
-  case placeholder_index_for_token(engine, token, occurrence) {
-    Some(index) -> index
-    None -> occurrence
-  }
+  placeholder_index_for_token(engine, token, occurrence)
+  |> option.unwrap(occurrence)
 }
 
 /// The index written in the token itself (an internal marker or a
@@ -84,8 +81,8 @@ pub fn index_of(engine: model.Engine, token: String, occurrence: Int) -> Int {
 /// its position.
 pub fn explicit_index(token: String) -> Option(Int) {
   case marker_index(token) {
-    Some(_) as matched -> matched
-    None ->
+    Ok(index) -> Some(index)
+    Error(Nil) ->
       case string.starts_with(token, "$") {
         True -> token |> string.drop_start(1) |> int.parse |> option.from_result
         False -> None
@@ -99,8 +96,8 @@ fn placeholder_index_for_token(
   occurrence: Int,
 ) -> Option(Int) {
   case marker_index(token) {
-    Some(_) as matched -> matched
-    None ->
+    Ok(index) -> Some(index)
+    Error(Nil) ->
       case engine {
         model.PostgreSQL ->
           token
@@ -121,25 +118,21 @@ fn placeholder_index_for_token(
   }
 }
 
-fn marker_index(token: String) -> Option(Int) {
-  let rest = case string.starts_with(token, "__sqlode_param_") {
-    True -> Some(string.drop_start(token, 15))
-    False ->
-      case string.starts_with(token, "__sqlode_slice_") {
-        True -> Some(string.drop_start(token, 15))
-        False -> None
+/// The index inside an internal marker (`__sqlode_param_3__`).
+pub fn marker_index(token: String) -> Result(Int, Nil) {
+  case token {
+    "__sqlode_param_" <> body | "__sqlode_slice_" <> body ->
+      case string.ends_with(body, "__") {
+        True -> int.parse(string.drop_end(body, 2))
+        False -> int.parse(body)
       }
+    _ -> Error(Nil)
   }
-  case rest {
-    None -> None
-    Some(body) -> {
-      let core = case string.ends_with(body, "__") {
-        True -> string.drop_end(body, 2)
-        False -> body
-      }
-      int.parse(core) |> option.from_result
-    }
-  }
+}
+
+/// Whether the placeholder is the internal marker of a `sqlode.slice`.
+pub fn is_slice_marker(token: String) -> Bool {
+  string.starts_with(token, "__sqlode_slice_")
 }
 
 /// Resolves placeholder index with SQLite named-placeholder deduplication.
@@ -159,10 +152,7 @@ pub fn resolve_index(
         Error(_) -> {
           let maybe_index =
             placeholder_index_for_token(engine, token, occurrence)
-          let stored = case maybe_index {
-            Some(i) -> i
-            None -> occurrence
-          }
+          let stored = option.unwrap(maybe_index, occurrence)
           #(maybe_index, occurrence + 1, dict.insert(seen, token, stored))
         }
       }
@@ -184,7 +174,7 @@ fn sequential_placeholder(engine: model.Engine) -> Bool {
 }
 
 fn build_occurrences(
-  ctx: AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   engine: model.Engine,
   tokens: List(String),
   occurrence: Int,
@@ -193,63 +183,35 @@ fn build_occurrences(
 ) -> List(PlaceholderOccurrence) {
   case tokens {
     [] -> list.reverse(acc)
-    [token, ..rest] ->
-      case engine {
-        model.SQLite if token != "?" ->
-          case dict.get(seen, token) {
-            Ok(existing_index) -> {
-              let default_name = default_param_name(ctx, token, existing_index)
-              build_occurrences(ctx, engine, rest, occurrence, seen, [
-                PlaceholderOccurrence(
-                  index: existing_index,
-                  token:,
-                  default_name:,
-                ),
-                ..acc
-              ])
-            }
-            Error(_) -> {
-              let index = case
-                placeholder_index_for_token(engine, token, occurrence)
-              {
-                Some(value) -> value
-                None -> occurrence
-              }
-              let default_name = default_param_name(ctx, token, index)
-              build_occurrences(
-                ctx,
-                engine,
-                rest,
-                occurrence + 1,
-                dict.insert(seen, token, index),
-                [PlaceholderOccurrence(index:, token:, default_name:), ..acc],
-              )
-            }
+    [token, ..rest] -> {
+      // Only SQLite reuses the index of a placeholder it has seen.
+      let #(index, next_occurrence, seen) = case engine, dict.get(seen, token) {
+        model.SQLite, Ok(existing_index) -> #(existing_index, occurrence, seen)
+        _, _ -> {
+          let index = index_of(engine, token, occurrence)
+          let seen = case token {
+            "?" -> seen
+            _ -> dict.insert(seen, token, index)
           }
-        _ -> {
-          let index = case
-            placeholder_index_for_token(engine, token, occurrence)
-          {
-            Some(value) -> value
-            None -> occurrence
-          }
-          let default_name = default_param_name(ctx, token, index)
-          build_occurrences(ctx, engine, rest, occurrence + 1, seen, [
-            PlaceholderOccurrence(index:, token:, default_name:),
-            ..acc
-          ])
+          #(index, occurrence + 1, seen)
         }
       }
+      let default_name = default_param_name(naming_ctx, token, index)
+      build_occurrences(naming_ctx, engine, rest, next_occurrence, seen, [
+        PlaceholderOccurrence(index:, token:, default_name:),
+        ..acc
+      ])
+    }
   }
 }
 
 fn default_param_name(
-  ctx: AnalyzerContext,
+  naming_ctx: naming.NamingContext,
   token: String,
   index: Int,
 ) -> String {
   case named_placeholder_name(token) {
-    Some(name) -> naming.to_snake_case(ctx.naming, name)
+    Some(name) -> naming.to_snake_case(naming_ctx, name)
     None -> "param" <> int.to_string(index)
   }
 }
@@ -265,7 +227,7 @@ fn named_placeholder_name(token: String) -> Option(String) {
         || string.starts_with(token, "?")
       {
         True -> {
-          let raw_name = string.slice(token, 1, string.length(token) - 1)
+          let raw_name = string.drop_start(token, 1)
           case char_utils.all_digits(raw_name) {
             True -> None
             False -> Some(raw_name)

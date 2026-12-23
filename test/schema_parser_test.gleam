@@ -1198,3 +1198,53 @@ pub fn table_options_after_column_list_are_ignored_test() {
   let assert [t] = my.tables
   list.map(t.columns, fn(c) { c.name }) |> should.equal(["id", "y"])
 }
+
+pub fn view_literal_columns_are_not_nullable_test() {
+  let assert Ok(#(catalog, _)) =
+    schema_parser.parse_files(
+      [
+        #(
+          "schema.sql",
+          "CREATE TABLE t (id INT NOT NULL);
+CREATE VIEW v AS SELECT 1 AS one, 1.5 AS half, 'a' AS letter, count(id) AS n, max(id) AS top, avg(id) AS mean, coalesce(id, 0) AS known, rank() AS place, cast(id AS TEXT) AS text_id FROM t;",
+        ),
+      ],
+      model.PostgreSQL,
+    )
+  let assert Ok(view) = list.find(catalog.tables, fn(t) { t.name == "v" })
+  view.columns
+  |> should.equal([
+    model.Column("one", model.IntType, False),
+    model.Column("half", model.FloatType, False),
+    model.Column("letter", model.StringType, False),
+    model.Column("n", model.IntType, False),
+    model.Column("top", model.IntType, True),
+    model.Column("mean", model.FloatType, True),
+    model.Column("known", model.IntType, False),
+    model.Column("place", model.IntType, False),
+    model.Column("text_id", model.StringType, True),
+  ])
+}
+
+/// `ADD <constraint>` is not a column definition.
+pub fn alter_table_add_constraint_adds_no_column_test() {
+  use action <- list.each([
+    "ADD CONSTRAINT c UNIQUE (id)", "ADD PRIMARY KEY (id)", "ADD UNIQUE (id)",
+    "ADD FOREIGN KEY (id) REFERENCES o (id)", "ADD CHECK (id > 0)",
+    "ADD INDEX by_id (id)",
+  ])
+  let assert Ok(#(catalog, [])) =
+    schema_parser.parse_files(
+      [
+        #(
+          "schema.sql",
+          "CREATE TABLE t (id INT NOT NULL);\nALTER TABLE t " <> action <> ";",
+        ),
+      ],
+      model.MySQL,
+    )
+  catalog.tables
+  |> should.equal([
+    model.Table("t", [model.Column("id", model.IntType, False)]),
+  ])
+}

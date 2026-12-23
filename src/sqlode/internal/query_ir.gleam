@@ -257,7 +257,7 @@ pub type Expr {
   Between(expr: Expr, low: Expr, high: Expr, negated: Bool)
   /// `expr IS [NOT] NULL` / `IS [NOT] TRUE|FALSE|UNKNOWN`.
   IsCheck(expr: Expr, predicate: IsPredicate, negated: Bool)
-  /// `[NOT] LIKE` / `[NOT] ILIKE` / `[NOT] SIMILAR TO`.
+  /// `[NOT] LIKE` / `[NOT] ILIKE`.
   LikeExpr(
     expr: Expr,
     op: LikeOp,
@@ -302,7 +302,6 @@ pub type IsPredicate {
 pub type LikeOp {
   Like
   Ilike
-  SimilarTo
 }
 
 pub type InSource {
