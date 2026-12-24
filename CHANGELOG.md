@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-24
+
 ### Fixed
 
 - `generate` and `verify` never finished on a result column with a sign in front of something sqlode cannot type, such as `SELECT -my_fn(id)` or `SELECT -missing`. They stop with SQD4007 or SQD4002 now, as they do without the sign. Arithmetic on a column named like a SQL keyword hung in the same way, so `SELECT key + 1` and `SELECT -action` are typed from the column now.
@@ -19,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ALTER TABLE` skipped `MODIFY`, `CHANGE` and `ALTER COLUMN` of a column named like a SQL keyword, such as `action` or `key`, and `MODIFY COLUMN IF EXISTS`, so the generated code kept the old type.
 - A MySQL ENUM or SET column that a later migration defines again generated its Gleam type twice, which did not compile. The last definition is used.
 - The arguments of a schema-qualified call ran on to the end of the expression, so what followed the call was ignored. `pg_catalog.length(name) || 'a'` was typed as `Int`, and `pg_catalog.count(*) FILTER (WHERE id = $1)` stopped with SQD4003. A schema-qualified call reads like the same call without the schema now, also with quoted names.
-- A parameter compared with a schema-qualified call on a column takes the type the function returns, so `$1` in `pg_catalog.length(name) = $1` is an `Int` and not the `String` of `name`. For a function sqlode does not know, it keeps the column's type as before.
+- A parameter compared with a schema-qualified call on a column takes the type the function returns, so `$1` in `pg_catalog.length(name) = $1` is an `Int` and not the `String` of `name`. For a function sqlode does not know, it keeps the column's type as before. A parameter passed to a schema-qualified function sqlode does not know, as in `app.f($1) = name`, no longer takes the column's type and stops with SQD4003. Cast it, as in `app.f($1::text) = name`.
 
 ## [0.38.0] - 2026-12-02
 
