@@ -55,7 +55,7 @@ The `All checks` job runs `integration_test/run.sh` against PostgreSQL 18 (servi
 
 `.github/workflows/mutation.yml` runs `gleam run -m metamon/mutation`, which changes one operator, `!` or boolean literal at a time in a copy of the project and runs `gleam test` after each change. A mutant the suite still passes (a survivor) points at a branch no test pins down. Pull requests and pushes mutate the modules they change, and the weekly run mutates every module (about 780 mutants). The job fails on a survivor that `doc/mutation/baseline.json` does not list.
 
-The baseline comes from a full local run with two workers (2026-12-23) in which every mutant compiled. The one before it had 183 mutants recorded as `COMPILE_ERROR`: a test wrote generated code under `src/`, a mutant broke that code and the test failed before removing it, and every later build of that worker failed. `COMPILE_ERROR` entries are not measured, so check that a new run has none before recording it. To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. `just mutation` runs every module locally; a loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
+The baseline comes from a full local run with two workers (2026-12-24) in which every mutant compiled. The one before it had 183 mutants recorded as `COMPILE_ERROR`: a test wrote generated code under `src/`, a mutant broke that code and the test failed before removing it, and every later build of that worker failed. `COMPILE_ERROR` entries are not measured, so check that a new run has none before recording it. To record a new one, download the `mutation-results` artifact of a weekly run to `build/mutation/results.json` and run `just mutation-record`, which also rewrites the table below. `just mutation` runs every module locally; a loaded machine can time out tests that pass on CI, so record the baseline from a CI run.
 
 <!-- mutation:start -->
 | Module | Killed | Lived | Timed out | Score |
@@ -65,31 +65,31 @@ The baseline comes from a full local run with two workers (2026-12-23) in which 
 | `sqlode/internal/capabilities` | 6 | 0 | 0 | 100.0% |
 | `sqlode/internal/char_utils` | 62 | 36 | 0 | 63.3% |
 | `sqlode/internal/codegen/adapter` | 9 | 0 | 0 | 100.0% |
-| `sqlode/internal/codegen/common` | 10 | 1 | 0 | 90.9% |
-| `sqlode/internal/codegen/models` | 6 | 2 | 0 | 75.0% |
-| `sqlode/internal/codegen/params` | 4 | 1 | 0 | 80.0% |
+| `sqlode/internal/codegen/common` | 11 | 0 | 0 | 100.0% |
+| `sqlode/internal/codegen/models` | 7 | 1 | 0 | 87.5% |
+| `sqlode/internal/codegen/params` | 4 | 0 | 0 | 100.0% |
 | `sqlode/internal/codegen/queries` | 8 | 0 | 0 | 100.0% |
 | `sqlode/internal/config` | 5 | 5 | 0 | 50.0% |
-| `sqlode/internal/generate` | 28 | 5 | 0 | 84.8% |
+| `sqlode/internal/generate` | 29 | 5 | 0 | 85.3% |
 | `sqlode/internal/lexer` | 37 | 1 | 0 | 97.4% |
 | `sqlode/internal/model` | 18 | 0 | 0 | 100.0% |
 | `sqlode/internal/naming` | 11 | 5 | 0 | 68.8% |
 | `sqlode/internal/query_analyzer` | 12 | 3 | 0 | 80.0% |
-| `sqlode/internal/query_analyzer/column_inferencer` | 107 | 34 | 0 | 75.9% |
+| `sqlode/internal/query_analyzer/column_inferencer` | 110 | 26 | 0 | 80.9% |
 | `sqlode/internal/query_analyzer/context` | 2 | 0 | 0 | 100.0% |
 | `sqlode/internal/query_analyzer/embed_rewriter` | 3 | 1 | 0 | 75.0% |
-| `sqlode/internal/query_analyzer/expr_parser` | 42 | 21 | 0 | 66.7% |
+| `sqlode/internal/query_analyzer/expr_parser` | 43 | 20 | 0 | 68.3% |
 | `sqlode/internal/query_analyzer/param_inferencer` | 10 | 9 | 0 | 52.6% |
 | `sqlode/internal/query_analyzer/placeholder` | 6 | 5 | 0 | 54.5% |
 | `sqlode/internal/query_analyzer/token_utils` | 67 | 35 | 0 | 65.7% |
-| `sqlode/internal/query_analyzer/type_inference` | 28 | 13 | 0 | 68.3% |
+| `sqlode/internal/query_analyzer/type_inference` | 29 | 12 | 0 | 70.7% |
 | `sqlode/internal/query_parser` | 23 | 4 | 0 | 85.2% |
 | `sqlode/internal/query_validation` | 11 | 3 | 0 | 78.6% |
-| `sqlode/internal/schema_parser` | 51 | 5 | 0 | 91.1% |
+| `sqlode/internal/schema_parser` | 53 | 5 | 0 | 91.4% |
 | `sqlode/internal/type_mapping` | 3 | 0 | 0 | 100.0% |
 | `sqlode/internal/verify` | 1 | 4 | 0 | 20.0% |
 | `sqlode/runtime` | 10 | 0 | 0 | 100.0% |
-| all | 584 | 200 | 0 | 74.5% |
+| all | 594 | 187 | 0 | 76.1% |
 <!-- mutation:end -->
 
 ## Nightly runs
