@@ -805,7 +805,7 @@ scenarios:
             printf 'CREATE TABLE items (\n  id INTEGER PRIMARY KEY,\n  key INTEGER NOT NULL\n);\n' > "${workdir}/sign/db/schema.sql"
             printf -- '-- name: Negated :many\nSELECT -my_fn(id) AS x FROM items;\n' > "${workdir}/sign/db/query.sql"
             printf 'version: "2"\nsql:\n  - schema: "db/schema.sql"\n    queries: "db/query.sql"\n    engine: "postgresql"\n    gen:\n      gleam:\n        out: "src/db"\n' > "${workdir}/sign/sqlode.yaml"
-            ERL_FLAGS="+hmax 67108864" ./spec/support/sqlode.sh generate --config="${workdir}/sign/sqlode.yaml"
+            ERL_FLAGS="$ERL_FLAGS +hmax 67108864" ./spec/support/sqlode.sh generate --config="${workdir}/sign/sqlode.yaml"
           timeout: 30s
       - assert:
           exit_code: 1
@@ -814,7 +814,7 @@ scenarios:
       - run:
           command: |
             printf -- '-- name: Shifted :many\nSELECT key + 1 AS next, -key AS negated FROM items;\n' > "${workdir}/sign/db/query.sql"
-            ERL_FLAGS="+hmax 67108864" ./spec/support/sqlode.sh generate --config="${workdir}/sign/sqlode.yaml"
+            ERL_FLAGS="$ERL_FLAGS +hmax 67108864" ./spec/support/sqlode.sh generate --config="${workdir}/sign/sqlode.yaml"
           timeout: 30s
       - assert:
           exit_code: 0
