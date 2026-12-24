@@ -232,9 +232,11 @@ pub type Expr {
   Unary(op: String, arg: Expr)
   /// Binary operator (arithmetic, comparison, logical, string, JSON).
   Binary(op: String, left: Expr, right: Expr)
-  /// Function call. `distinct` covers `COUNT(DISTINCT x)`. `filter`
-  /// and `over` carry the optional tail clauses.
+  /// Function call. `schema` is the qualifier of `app.slug(x)`.
+  /// `distinct` covers `COUNT(DISTINCT x)`. `filter` and `over` carry
+  /// the optional tail clauses.
   Func(
+    schema: Option(String),
     name: String,
     args: List(FuncArg),
     distinct: Bool,

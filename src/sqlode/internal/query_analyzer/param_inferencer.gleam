@@ -10,6 +10,7 @@ import sqlode/internal/query_analyzer/context.{
 }
 import sqlode/internal/query_analyzer/placeholder
 import sqlode/internal/query_analyzer/token_utils
+import sqlode/internal/query_analyzer/type_inference
 import sqlode/internal/query_ir
 
 /// Structured IR variant. Consumes the pre-parsed `InsertStatement`
@@ -237,12 +238,12 @@ fn equality_match(
     // column's type, and a bound that is not is walked like any
     // expression, in source order.
     query_ir.Between(expr: subject, low:, high:, ..) ->
-      case column_of(subject) {
-        Some(#(table, name)) ->
+      case subject_of(subject) {
+        Some(subject) ->
           Some(
             list.flat_map([low, high], fn(bound) {
               case param_of(bound) {
-                Some(raw) -> [token_utils.column_match(table, name, raw)]
+                Some(raw) -> [subject_match(subject, raw)]
                 None -> walk_expr(bound, equality_match)
               }
             }),
@@ -464,13 +465,11 @@ fn comparison_match(
   left: query_ir.Expr,
   right: query_ir.Expr,
 ) -> Option(token_utils.EqualityMatch) {
-  case column_of(left), param_of(right) {
-    Some(#(table, name)), Some(raw) ->
-      Some(token_utils.column_match(table, name, raw))
+  case subject_of(left), param_of(right) {
+    Some(subject), Some(raw) -> Some(subject_match(subject, raw))
     _, _ ->
-      case column_of(right), param_of(left) {
-        Some(#(table, name)), Some(raw) ->
-          Some(token_utils.column_match(table, name, raw))
+      case subject_of(right), param_of(left) {
+        Some(subject), Some(raw) -> Some(subject_match(subject, raw))
         _, _ -> None
       }
   }
@@ -480,18 +479,45 @@ fn like_match(
   subject: query_ir.Expr,
   pattern: query_ir.Expr,
 ) -> Option(token_utils.EqualityMatch) {
-  case column_of(subject), param_of(pattern) {
-    Some(#(table, name)), Some(raw) ->
-      Some(token_utils.column_match(table, name, raw))
+  case subject_of(subject), param_of(pattern) {
+    Some(subject), Some(raw) -> Some(subject_match(subject, raw))
     _, _ -> None
   }
 }
 
-fn column_of(expr: query_ir.Expr) -> Option(#(Option(String), String)) {
+/// What a parameter takes its type from: a column, or a function called
+/// on a column.
+type Subject {
+  Subject(table: Option(String), column: String, function: Option(String))
+}
+
+/// A column, or a schema-qualified call with a column as its only
+/// argument. An unqualified call is no subject: its parameter needs a
+/// cast.
+fn subject_of(expr: query_ir.Expr) -> Option(Subject) {
   case expr {
-    query_ir.ColumnRef(table:, name:) -> Some(#(table, name))
+    query_ir.ColumnRef(table:, name:) ->
+      Some(Subject(table:, column: name, function: None))
+    query_ir.Func(
+      schema: Some(_),
+      name: function,
+      args: [query_ir.FuncArg(query_ir.ColumnRef(table:, name:))],
+      filter: None,
+      over: None,
+      ..,
+    ) -> Some(Subject(table:, column: name, function: Some(function)))
     _ -> None
   }
+}
+
+fn subject_match(
+  subject: Subject,
+  placeholder: String,
+) -> token_utils.EqualityMatch {
+  token_utils.EqualityMatch(
+    ..token_utils.column_match(subject.table, subject.column, placeholder),
+    function: subject.function,
+  )
 }
 
 fn param_of(expr: query_ir.Expr) -> Option(String) {
@@ -525,6 +551,21 @@ type InBinding {
   /// `col + placeholder`: the database gives the placeholder the type
   /// of the other operand when that operand is numeric.
   NumericOperand
+}
+
+/// The column with the type that `function` returns for it.
+fn through_function(
+  column: model.Column,
+  function: Option(String),
+) -> model.Column {
+  case function {
+    None -> column
+    Some(name) ->
+      model.Column(
+        ..column,
+        scalar_type: type_inference.return_type(name, column.scalar_type),
+      )
+  }
 }
 
 /// The type a placeholder takes from the column it is bound to, or
@@ -616,11 +657,11 @@ fn in_list_matches(
   subject: query_ir.Expr,
   values: List(query_ir.Expr),
 ) -> List(token_utils.EqualityMatch) {
-  case column_of(subject) {
-    Some(#(table, name)) ->
+  case subject_of(subject) {
+    Some(subject) ->
       list.filter_map(values, fn(value) {
         case param_of(value) {
-          Some(raw) -> Ok(token_utils.column_match(table, name, raw))
+          Some(raw) -> Ok(subject_match(subject, raw))
           None -> Error(Nil)
         }
       })
@@ -642,16 +683,13 @@ fn quantified_match(
   right: query_ir.Expr,
 ) -> Option(InMatch) {
   let right = unwrap_single_tuple(right)
-  case column_of(left), param_of(right) {
-    Some(#(table, name)), Some(raw) ->
-      Some(InMatch(token_utils.column_match(table, name, raw), ArrayOfColumn))
+  case subject_of(left), param_of(right) {
+    Some(subject), Some(raw) ->
+      Some(InMatch(subject_match(subject, raw), ArrayOfColumn))
     _, _ ->
-      case param_of(left), column_of(right) {
-        Some(raw), Some(#(table, name)) ->
-          Some(InMatch(
-            token_utils.column_match(table, name, raw),
-            ElementOfColumn,
-          ))
+      case param_of(left), subject_of(right) {
+        Some(raw), Some(subject) ->
+          Some(InMatch(subject_match(subject, raw), ElementOfColumn))
         _, _ -> None
       }
   }
@@ -774,7 +812,9 @@ fn scan_token_matches(
       // column's nullability because they go through
       // `infer_insert_params_from_ir`, not this scanner.
       let bound =
-        option.then(column, bind_to_column(binding, match.placeholder, _))
+        column
+        |> option.map(through_function(_, match.function))
+        |> option.then(bind_to_column(binding, match.placeholder, _))
       let acc = case maybe_index, bound {
         Some(index), Some(column) -> [
           #(index, model.Column(..column, nullable: False)),

@@ -1339,6 +1339,20 @@ fn infer_expression_type_token_path(
       }
     }
 
+    // A known function called through its schema: `pg_catalog.max(x)`.
+    [lexer.Ident(_), lexer.Dot, lexer.Ident(name), lexer.LParen, ..rest] ->
+      case type_inference.classify_function(string.lowercase(name)) {
+        type_inference.FnUnknown ->
+          infer_by_scanning(tokens, catalog, table_names, query_name)
+        _ ->
+          infer_expression_type_token_path(
+            [lexer.Ident(name), lexer.LParen, ..rest],
+            catalog,
+            table_names,
+            query_name,
+          )
+      }
+
     // --- Bare date/time identifiers (no parens) ---
     [lexer.Ident(fn_name)] -> {
       let lowered = string.lowercase(fn_name)

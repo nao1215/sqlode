@@ -1338,6 +1338,7 @@ fn parse_cast(
       case string.lowercase(word) {
         "interval" -> #(
           query_ir.Func(
+            schema: None,
             name: "interval",
             args: [query_ir.FuncArg(expr: query_ir.StringLit(value: val))],
             distinct: False,
@@ -1525,10 +1526,31 @@ fn parse_atom(
           let #(inside, after) = token_utils.collect_paren_contents(rest)
           #(query_ir.Macro(name: string.lowercase(name), body: inside), after)
         }
-        _ -> parse_function_call(name, [lexer.LParen, ..rest], engine)
+        _ -> parse_function_call(Some(s), name, rest, engine)
       }
+    [
+      lexer.Ident(schema),
+      lexer.Dot,
+      lexer.QuotedIdent(name),
+      lexer.LParen,
+      ..rest
+    ]
+    | [
+        lexer.QuotedIdent(schema),
+        lexer.Dot,
+        lexer.Ident(name),
+        lexer.LParen,
+        ..rest
+      ]
+    | [
+        lexer.QuotedIdent(schema),
+        lexer.Dot,
+        lexer.QuotedIdent(name),
+        lexer.LParen,
+        ..rest
+      ] -> parse_function_call(Some(schema), name, rest, engine)
     [lexer.Ident(name), lexer.LParen, ..rest] ->
-      parse_function_call(name, rest, engine)
+      parse_function_call(None, name, rest, engine)
     [lexer.Ident(table), lexer.Dot, lexer.Star, ..rest] -> #(
       query_ir.StarRef(table: Some(string.lowercase(table))),
       rest,
@@ -1550,7 +1572,9 @@ fn parse_atom(
   }
 }
 
+/// Parse the call of `name` whose tokens start after `(`.
 fn parse_function_call(
+  schema: Option(String),
   name: String,
   tokens: List(lexer.Token),
   engine: model.Engine,
@@ -1573,6 +1597,7 @@ fn parse_function_call(
   let #(over, after_over) = parse_over_clause(after_filter, engine)
   #(
     query_ir.Func(
+      schema: option.map(schema, string.lowercase),
       name: string.lowercase(name),
       args: args,
       distinct: distinct,

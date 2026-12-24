@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - MySQL `ALTER TABLE ... MODIFY` and `CHANGE` with a type sqlode does not know, or without a type, turned the column into a `String` without a message. They stop with SQD2003 now, as `CREATE TABLE` does with the same type. `NATIONAL VARCHAR` and `NATIONAL CHAR` are known types.
 - `ALTER TABLE` skipped `MODIFY`, `CHANGE` and `ALTER COLUMN` of a column named like a SQL keyword, such as `action` or `key`, and `MODIFY COLUMN IF EXISTS`, so the generated code kept the old type.
 - A MySQL ENUM or SET column that a later migration defines again generated its Gleam type twice, which did not compile. The last definition is used.
+- The arguments of a schema-qualified call ran on to the end of the expression, so what followed the call was ignored. `pg_catalog.length(name) || 'a'` was typed as `Int`, and `pg_catalog.count(*) FILTER (WHERE id = $1)` stopped with SQD4003. A schema-qualified call reads like the same call without the schema now, also with quoted names.
+- A parameter compared with a schema-qualified call on a column takes the type the function returns, so `$1` in `pg_catalog.length(name) = $1` is an `Int` and not the `String` of `name`. For a function sqlode does not know, it keeps the column's type as before.
 
 ## [0.38.0] - 2026-12-02
 
