@@ -75,17 +75,17 @@ writer.gleam          -- write generated files to disk
 
 Key modules:
 
-- `src/sqlode/model.gleam` -- shared types used across the pipeline (`ScalarType`, `ParsedQuery`, `AnalyzedQuery`, `Catalog`)
+- `src/sqlode/internal/model.gleam` -- shared types used across the pipeline (`ScalarType`, `ParsedQuery`, `AnalyzedQuery`, `Catalog`)
 - `src/sqlode/runtime.gleam` -- public API types imported by generated code (`RawQuery`, `QueryCommand`, `Value`)
-- `src/sqlode/lexer.gleam` -- SQL tokenizer producing `List(Token)`
-- `src/sqlode/generate.gleam` -- orchestrates the full pipeline from config to file output
+- `src/sqlode/internal/lexer.gleam` -- SQL tokenizer producing `List(Token)`
+- `src/sqlode/internal/generate.gleam` -- orchestrates the full pipeline from config to file output
 
 ## Adding a new SQL type mapping
 
 SQL type mappings live in `model.gleam`. To add support for a new SQL type:
 
 1. If the type maps to an existing `ScalarType` variant (e.g., `MONEY` maps to `FloatType`), add the type keyword to the appropriate pattern list in `parse_sql_type`.
-2. If the type needs a new `ScalarType` variant, add the variant to the `ScalarType` type, then update `parse_sql_type`, `scalar_type_to_gleam_type`, `scalar_type_to_decoder`, and `scalar_type_to_value_function`.
+2. If the type needs a new `ScalarType` variant, add the variant to the `ScalarType` type, then update `parse_sql_type` and, in `type_mapping.gleam`, `scalar_type_to_gleam_type`, `scalar_type_to_decoder`, and `scalar_type_to_runtime_function`.
 3. Add a test in `test/model_test.gleam` or `test/schema_parser_test.gleam`.
 
 ## Adding a new query command
@@ -93,9 +93,9 @@ SQL type mappings live in `model.gleam`. To add support for a new SQL type:
 Query commands are defined in `runtime.gleam` as `QueryCommand` variants.
 
 1. Add the variant to `QueryCommand` in `src/sqlode/runtime.gleam`.
-2. Add the annotation string (e.g., `:newcmd`) to `parse_query_command` and `query_command_to_string` in `model.gleam`.
+2. Add the annotation string (e.g., `:newcmd`) to `annotations`, `annotation_text` and `query_command_to_string` in `model.gleam`.
 3. Handle the new command in the codegen modules (`codegen/queries.gleam`, `codegen/adapter.gleam`).
-4. If the command is not yet supported, add it to `validate_unsupported_annotations` in `generate.gleam`.
+4. If the command is not yet supported, add it to `validate_unsupported_annotations` in `query_validation.gleam`.
 
 ## Code style
 
@@ -130,3 +130,7 @@ User-facing docs (README, release notes, hexdocs) follow a terse reference-orien
 - [ ] Each new section is either purely reference or purely tutorial — not both
 - [ ] Code examples are runnable as written; any required imports are shown
 - [ ] New options/flags are added to the relevant reference table, not only described in prose
+
+## AI assistants
+
+You may use an LLM to write a contribution. Do not add a `Co-authored-by:` trailer or a "Generated with" line for an AI tool. A pull request that has one is closed, because it shows this file was not read.
