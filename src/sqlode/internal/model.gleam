@@ -603,6 +603,8 @@ fn classify_builtin_type(base: String) -> Result(ScalarType, Nil) {
     | "bpchar"
     | "nchar"
     | "nvarchar"
+    | // NATIONAL CHAR, NATIONAL VARCHAR and NATIONAL CHARACTER VARYING.
+      "national"
     | "clob"
     | "nclob"
     | "longtext"

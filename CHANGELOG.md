@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A custom type with `encode` and `decode` hooks from a module, such as `gleam_type: app/types.Name`, did not compile when a query returned it, because `queries.gleam` and the native adapter called `types.name_from_string` without importing `app/types`.
 - With `omit_unused_models: true`, `models.gleam` left out the type of every MySQL SET column, also when a query or a kept table used it, so the generated code did not compile. A SET type is kept when it is used, as an ENUM type already was.
 - The adapters that `runtime: native` generates no longer make the compiler warn, which failed a build with `--warnings-as-errors`. They imported `models` for an enum parameter, `gleam/option` for a nullable column or parameter and, with sqlight, `gleam/result` for `:many` queries, all unused, and defined `value_to_pog` or its sqlight and shork counterpart when no query had a parameter.
+- MySQL `ALTER TABLE ... MODIFY` and `CHANGE` with a type sqlode does not know, or without a type, turned the column into a `String` without a message. They stop with SQD2003 now, as `CREATE TABLE` does with the same type. `NATIONAL VARCHAR` and `NATIONAL CHAR` are known types.
+- `ALTER TABLE` skipped `MODIFY`, `CHANGE` and `ALTER COLUMN` of a column named like a SQL keyword, such as `action` or `key`, and `MODIFY COLUMN IF EXISTS`, so the generated code kept the old type.
+- A MySQL ENUM or SET column that a later migration defines again generated its Gleam type twice, which did not compile. The last definition is used.
 
 ## [0.38.0] - 2026-12-02
 

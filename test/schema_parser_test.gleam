@@ -1,4 +1,5 @@
 import gleam/list
+import gleam/result
 import gleam/string
 import gleeunit
 import gleeunit/should
@@ -1043,6 +1044,97 @@ ALTER TABLE `prices` MODIFY COLUMN `amount` DECIMAL(20,6) NOT NULL;"
   let assert [table] = catalog.tables
   let assert Ok(amount) = list.find(table.columns, fn(c) { c.name == "amount" })
   amount.scalar_type |> should.equal(model.DecimalType)
+}
+
+const altered_table =
+  "CREATE TABLE t (id INTEGER PRIMARY KEY, a VARCHAR(10) NOT NULL, action VARCHAR(5) NOT NULL);
+"
+
+fn alter(statement: String) -> Result(model.Catalog, String) {
+  schema_parser.parse_files(
+    [#("s.sql", altered_table <> "ALTER TABLE t " <> statement <> ";")],
+    model.MySQL,
+  )
+  |> result.map(fn(parsed) { parsed.0 })
+  |> result.map_error(schema_parser.error_to_string)
+}
+
+// An unknown type in MODIFY or CHANGE used to turn the column into a
+// String, while the same type in CREATE TABLE is an error.
+pub fn mysql_alter_modify_rejects_unknown_type_test() {
+  let invalid = "SQD2003: s.sql: Invalid column definition in table t: "
+  let unknown = fn(clause, type_text) {
+    clause
+    <> ": unsupported or unrecognized type \""
+    <> type_text
+    <> "\". Use a supported SQL type; if this statement should be ignored, remove it from the schema file."
+  }
+  use #(statement, detail) <- list.each([
+    #("MODIFY a BIGNIT", unknown("MODIFY \"a\"", "BIGNIT")),
+    #("MODIFY COLUMN a BIGNIT NOT NULL", unknown("MODIFY \"a\"", "BIGNIT")),
+    #("MODIFY a GEOMETRY", unknown("MODIFY \"a\"", "GEOMETRY")),
+    #("CHANGE a b BIGNIT", unknown("CHANGE \"a\"", "BIGNIT")),
+    #("CHANGE COLUMN a b BIGNIT", unknown("CHANGE \"a\"", "BIGNIT")),
+    #("MODIFY a", "missing type for column a"),
+    #("MODIFY a NOT NULL", "missing type for column a"),
+    #("CHANGE a b", "missing type for column b"),
+  ])
+  #(statement, alter(statement))
+  |> should.equal(#(statement, Error(invalid <> detail)))
+}
+
+// These named no column sqlode could read, so the statement was dropped
+// and the column kept its old type.
+pub fn mysql_alter_modify_finds_the_column_test() {
+  let id = model.Column("id", model.IntType, False)
+  let a = model.Column("a", model.StringType, False)
+  let action = model.Column("action", model.StringType, False)
+  let int = fn(name) { model.Column(name, model.IntType, True) }
+  use #(statement, columns) <- list.each([
+    #("MODIFY action BIGINT", [id, a, int("action")]),
+    #("CHANGE action b BIGINT", [id, a, int("b")]),
+    #("CHANGE a key BIGINT", [id, int("key"), action]),
+    #("MODIFY COLUMN IF EXISTS a BIGINT", [id, int("a"), action]),
+    #("CHANGE COLUMN IF EXISTS a b BIGINT", [id, int("b"), action]),
+    #("MODIFY IF EXISTS a BIGINT", [id, int("a"), action]),
+    #("ALTER COLUMN action TYPE BIGINT", [
+      id,
+      a,
+      model.Column("action", model.IntType, False),
+    ]),
+    #("ALTER COLUMN action DROP NOT NULL", [
+      id,
+      a,
+      model.Column("action", model.StringType, True),
+    ]),
+    #("MODIFY a NATIONAL VARCHAR(20) NOT NULL", [id, a, action]),
+    // What follows the type is not part of it.
+    #("MODIFY a BIGINT AFTER id", [id, int("a"), action]),
+    #("MODIFY a BIGINT FIRST", [id, int("a"), action]),
+    #("MODIFY a BIGINT COMMENT 'BIGNIT'", [id, int("a"), action]),
+  ])
+  let assert Ok(catalog) = alter(statement)
+  let assert [table] = catalog.tables
+  #(statement, table.columns) |> should.equal(#(statement, columns))
+}
+
+// The type of an inline ENUM or SET is named after its table and column,
+// so defining the column again has to replace the old definition.
+pub fn mysql_redefined_enum_replaces_the_old_one_test() {
+  let create =
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, st ENUM('on') NOT NULL);"
+  use redefine <- list.each([
+    "ALTER TABLE t MODIFY st ENUM('on', 'off') NOT NULL;",
+    "ALTER TABLE t CHANGE st st ENUM('on', 'off') NOT NULL;",
+    "ALTER TABLE t DROP COLUMN st; ALTER TABLE t ADD COLUMN st ENUM('on', 'off') NOT NULL;",
+    "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, st ENUM('on', 'off') NOT NULL);",
+  ])
+  let assert Ok(#(catalog, _)) =
+    schema_parser.parse_files([#("s.sql", create <> redefine)], model.MySQL)
+  #(redefine, catalog.enums)
+  |> should.equal(
+    #(redefine, [model.EnumDef("t_st", ["on", "off"], model.MySqlEnum)]),
+  )
 }
 
 pub fn mysql_create_view_with_backticks_test() {

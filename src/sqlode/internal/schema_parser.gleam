@@ -109,7 +109,7 @@ fn apply_statement(
         tables,
         engine,
       ))
-      ParsedSchema(..schema, tables:, enums: list.append(enums, added_enums))
+      ParsedSchema(..schema, tables:, enums: define_enums(enums, added_enums))
     }
     False, False -> {
       use statement <- result.try(parse_statement_tokens(
@@ -124,7 +124,7 @@ fn apply_statement(
             ParsedSchema(
               ..schema,
               tables: [table, ..tables],
-              enums: list.append(enums, new_enums),
+              enums: define_enums(enums, new_enums),
             ),
           )
         DDLApplied(action:) -> {
@@ -557,9 +557,12 @@ fn strip_if_not_exists(tokens: List(lexer.Token)) -> List(lexer.Token) {
   }
 }
 
+/// The name `token` stands for. A keyword is a name too: columns are
+/// called `action` or `key`, and `CREATE TABLE` accepts them.
 fn extract_ident(token: lexer.Token) -> String {
   case token {
-    lexer.Ident(n) | lexer.QuotedIdent(n) -> naming.normalize_identifier(n)
+    lexer.Ident(n) | lexer.QuotedIdent(n) | lexer.Keyword(n) ->
+      naming.normalize_identifier(n)
     _ -> ""
   }
 }
@@ -816,11 +819,16 @@ fn classify_mysql_change(
   }
 }
 
-/// The tokens after the leading `MODIFY [COLUMN]` or `CHANGE [COLUMN]`.
+/// The tokens after the leading `MODIFY [COLUMN] [IF EXISTS]` or
+/// `CHANGE [COLUMN] [IF EXISTS]`. `IF EXISTS` is MariaDB syntax.
 fn skip_optional_column(tokens: List(lexer.Token)) -> List(lexer.Token) {
-  case tokens {
+  let rest = case tokens {
     [_, lexer.Keyword("column"), ..rest] | [_, ..rest] -> rest
     [] -> []
+  }
+  case rest {
+    [lexer.Keyword("if"), lexer.Keyword("exists"), ..rest] -> rest
+    _ -> rest
   }
 }
 
@@ -919,28 +927,28 @@ fn apply_ddl_action(
           Error(InvalidColumn(
             path:,
             table: table_name,
-            detail: "ALTER COLUMN \""
-              <> column_name
-              <> "\" TYPE: unsupported or unrecognized type \""
-              <> type_text
-              <> "\". Use a supported SQL type; if this statement should be ignored, remove it from the schema file.",
+            detail: unrecognized_alter_type_detail(
+              "ALTER COLUMN \"" <> column_name <> "\" TYPE",
+              type_text,
+            ),
           ))
       }
     }
     AlterModifyColumn(table_name:, column_name:, type_tokens:, nullable:) -> {
-      let #(scalar_type, new_enums) =
-        resolve_mysql_alter_type(
-          type_tokens,
-          table_name,
-          column_name,
-          enums,
-          engine,
-        )
+      use #(scalar_type, new_enums) <- result.map(resolve_mysql_alter_type(
+        path,
+        "MODIFY \"" <> column_name <> "\"",
+        type_tokens,
+        table_name,
+        column_name,
+        enums,
+        engine,
+      ))
       let updated_tables =
         rewrite_column(tables, table_name, column_name, fn(c) {
           model.Column(..c, scalar_type:, nullable:)
         })
-      Ok(#(updated_tables, new_enums))
+      #(updated_tables, new_enums)
     }
     AlterChangeColumn(
       table_name:,
@@ -949,14 +957,15 @@ fn apply_ddl_action(
       type_tokens:,
       nullable:,
     ) -> {
-      let #(scalar_type, new_enums) =
-        resolve_mysql_alter_type(
-          type_tokens,
-          table_name,
-          new_name,
-          enums,
-          engine,
-        )
+      use #(scalar_type, new_enums) <- result.map(resolve_mysql_alter_type(
+        path,
+        "CHANGE \"" <> old_name <> "\"",
+        type_tokens,
+        table_name,
+        new_name,
+        enums,
+        engine,
+      ))
       let updated_tables =
         rewrite_column(tables, table_name, old_name, fn(_) {
           model.Column(
@@ -965,7 +974,7 @@ fn apply_ddl_action(
             nullable:,
           )
         })
-      Ok(#(updated_tables, new_enums))
+      #(updated_tables, new_enums)
     }
     AlterColumnSetNotNull(table_name:, column_name:) ->
       Ok(#(
@@ -1049,30 +1058,52 @@ fn rewrite_column(
 /// Resolve the new column type for a MySQL ALTER MODIFY/CHANGE: the
 /// type tokens may contain an inline `ENUM(...)` / `SET(...)`, in
 /// which case we synthesize a fresh `EnumDef` (named after the target
-/// column) and return it for the caller to append to the catalog.
-/// Otherwise the type is a declared enum or a built-in type, and an
-/// unrecognised one becomes `StringType`.
+/// column) and return the enums with it. Otherwise the type is a
+/// declared enum or a built-in type. `clause` names the action in the
+/// error for a type that is neither.
 fn resolve_mysql_alter_type(
+  path: String,
+  clause: String,
   type_tokens: List(lexer.Token),
   table_name: String,
   column_name: String,
   enums: List(model.EnumDef),
   engine: model.Engine,
-) -> #(model.ScalarType, List(model.EnumDef)) {
+) -> Result(#(model.ScalarType, List(model.EnumDef)), ParseError) {
+  let invalid = InvalidColumn(path:, table: table_name, detail: _)
   case
+    type_tokens,
     detect_mysql_inline_enum_set(type_tokens, table_name, column_name, engine)
   {
-    Some(InlineEnum(scalar_type:, new_enum:)) -> #(
-      scalar_type,
-      list.append(enums, [new_enum]),
-    )
-    None -> {
+    [], _ -> Error(invalid(missing_type_detail(column_name)))
+    _, Some(InlineEnum(scalar_type:, new_enum:)) ->
+      Ok(#(scalar_type, define_enums(enums, [new_enum])))
+    _, None -> {
       let type_text = render_type_tokens(type_tokens)
-      let scalar_type =
-        resolve_column_type(type_text, enums, engine)
-        |> result.unwrap(model.StringType)
-      #(scalar_type, enums)
+      resolve_column_type(type_text, enums, engine)
+      |> result.map(fn(scalar_type) { #(scalar_type, enums) })
+      |> result.replace_error(
+        invalid(unrecognized_alter_type_detail(clause, type_text)),
+      )
     }
+  }
+}
+
+/// Add enum definitions to the catalog. An inline MySQL `ENUM` or `SET`
+/// is named after its table and column, so a column that is defined
+/// again replaces its old definition.
+fn define_enums(
+  enums: List(model.EnumDef),
+  new_enums: List(model.EnumDef),
+) -> List(model.EnumDef) {
+  case new_enums {
+    [] -> enums
+    [_, ..] ->
+      enums
+      |> list.filter(fn(enum_def) {
+        !list.any(new_enums, fn(new_enum) { new_enum.name == enum_def.name })
+      })
+      |> list.append(new_enums)
   }
 }
 
@@ -1215,7 +1246,7 @@ fn parse_named_column(
       Error(InvalidColumn(
         path: path,
         table: table_name,
-        detail: "missing type for column " <> name,
+        detail: missing_type_detail(name),
       ))
     _ ->
       build_column_from_type_tokens(
@@ -1426,6 +1457,17 @@ fn resolve_column_type(
     Some(enum_name) -> Ok(model.EnumType(enum_name))
     None -> model.parse_sql_type_for_engine(type_text, engine)
   }
+}
+
+fn missing_type_detail(column_name: String) -> String {
+  "missing type for column " <> column_name
+}
+
+fn unrecognized_alter_type_detail(clause: String, type_text: String) -> String {
+  clause
+  <> ": unsupported or unrecognized type \""
+  <> type_text
+  <> "\". Use a supported SQL type; if this statement should be ignored, remove it from the schema file."
 }
 
 fn unrecognized_type_detail(type_text: String) -> String {
