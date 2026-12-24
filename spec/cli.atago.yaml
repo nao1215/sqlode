@@ -793,6 +793,78 @@ scenarios:
       - assert:
           exit_code: 0
 
+  # These used to run until the memory was full, because an operand that
+  # starts with a sign was split into itself. +hmax (in words) stops such
+  # a process at 512 MB instead of letting it take the machine down.
+  - name: generate stops on a sign before an expression it cannot type
+    steps:
+      - run:
+          command: |
+            rm -rf "${workdir}/sign"
+            mkdir -p "${workdir}/sign/db"
+            printf 'CREATE TABLE items (\n  id INTEGER PRIMARY KEY,\n  key INTEGER NOT NULL\n);\n' > "${workdir}/sign/db/schema.sql"
+            printf -- '-- name: Negated :many\nSELECT -my_fn(id) AS x FROM items;\n' > "${workdir}/sign/db/query.sql"
+            printf 'version: "2"\nsql:\n  - schema: "db/schema.sql"\n    queries: "db/query.sql"\n    engine: "postgresql"\n    gen:\n      gleam:\n        out: "src/db"\n' > "${workdir}/sign/sqlode.yaml"
+            ERL_FLAGS="+hmax 67108864" ./spec/support/sqlode.sh generate --config="${workdir}/sign/sqlode.yaml"
+          timeout: 30s
+      - assert:
+          exit_code: 1
+          stderr:
+            contains: 'SQD4007: Query "Negated": unsupported expression "my_fn(id)"'
+      - run:
+          command: |
+            printf -- '-- name: Shifted :many\nSELECT key + 1 AS next, -key AS negated FROM items;\n' > "${workdir}/sign/db/query.sql"
+            ERL_FLAGS="+hmax 67108864" ./spec/support/sqlode.sh generate --config="${workdir}/sign/sqlode.yaml"
+          timeout: 30s
+      - assert:
+          exit_code: 0
+      - assert:
+          file:
+            path: sign/src/db/models.gleam
+            contains: "ShiftedRow(next: Int, negated: Int)"
+
+  - name: generate rejects an unknown type in ALTER TABLE MODIFY
+    steps:
+      - run:
+          command: |
+            rm -rf "${workdir}/modify"
+            mkdir -p "${workdir}/modify/db"
+            printf 'CREATE TABLE items (id INTEGER PRIMARY KEY, price INT NOT NULL);\nALTER TABLE items MODIFY price BIGNIT NOT NULL;\n' > "${workdir}/modify/db/schema.sql"
+            printf -- '-- name: ListPrices :many\nSELECT price FROM items;\n' > "${workdir}/modify/db/query.sql"
+            printf 'version: "2"\nsql:\n  - schema: "db/schema.sql"\n    queries: "db/query.sql"\n    engine: "mysql"\n    gen:\n      gleam:\n        out: "src/db"\n' > "${workdir}/modify/sqlode.yaml"
+            ./spec/support/sqlode.sh generate --config="${workdir}/modify/sqlode.yaml"
+      - assert:
+          exit_code: 1
+          stderr:
+            contains:
+              - 'SQD2003: '
+              - 'MODIFY "price": unsupported or unrecognized type "BIGNIT"'
+      - assert:
+          file:
+            path: modify/src/db/models.gleam
+            exists: false
+
+  - name: generate types a schema-qualified call and what follows it
+    steps:
+      - run:
+          command: |
+            rm -rf "${workdir}/qualified"
+            mkdir -p "${workdir}/qualified/db"
+            printf 'CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n' > "${workdir}/qualified/db/schema.sql"
+            printf -- "-- name: Labels :many\nSELECT pg_catalog.length(name) || 'a' AS label FROM people WHERE pg_catalog.length(name) = \$1;\n" > "${workdir}/qualified/db/query.sql"
+            printf 'version: "2"\nsql:\n  - schema: "db/schema.sql"\n    queries: "db/query.sql"\n    engine: "postgresql"\n    gen:\n      gleam:\n        out: "src/db"\n' > "${workdir}/qualified/sqlode.yaml"
+            ./spec/support/sqlode.sh generate --config="${workdir}/qualified/sqlode.yaml"
+      - assert:
+          exit_code: 0
+      - assert:
+          file:
+            path: qualified/src/db/models.gleam
+            contains: "LabelsRow(label: String)"
+      - assert:
+          file:
+            path: qualified/src/db/params.gleam
+            contains: "LabelsParams(name: Int)"
+
   # Whole-output snapshots. The scenarios above check single lines; these
   # pin the full help text and a full verify report, so a reworded flag,
   # a dropped line or a reordered finding shows up in review as a diff of
