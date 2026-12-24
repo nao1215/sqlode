@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `generate` and `verify` never finished on a result column with a sign in front of something sqlode cannot type, such as `SELECT -my_fn(id)` or `SELECT -missing`. They stop with SQD4007 or SQD4002 now, as they do without the sign. Arithmetic on a column named like a SQL keyword hung in the same way, so `SELECT key + 1` and `SELECT -action` are typed from the column now.
+
 ## [0.38.0] - 2026-12-02
 
 ### Fixed

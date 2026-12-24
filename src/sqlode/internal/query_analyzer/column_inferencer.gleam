@@ -1425,7 +1425,15 @@ fn infer_arithmetic_from_tokens(
   table_names: List(String),
   query_name: String,
 ) -> Result(#(model.ScalarType, Bool), AnalysisError) {
-  let operands = split_arithmetic_operands(tokens)
+  // Inferring an operand can come back here, so each one has to be
+  // shorter than `tokens`. A single operand is `tokens` itself unless a
+  // sign in front of it can be taken off.
+  use operands <- result.try(case split_arithmetic_operands(tokens), tokens {
+    [_], [lexer.Operator("-"), ..rest] | [_], [lexer.Operator("+"), ..rest] ->
+      Ok([rest])
+    [_], _ -> unsupported(query_name, tokens)
+    operands, _ -> Ok(operands)
+  })
   use atom_types <- result.try(
     list.try_map(operands, fn(operand_tokens) {
       infer_atom_type(operand_tokens, catalog, table_names, query_name)
@@ -1439,12 +1447,12 @@ fn infer_arithmetic_from_tokens(
 }
 
 /// Split tokens at top-level `+`, `-`, `*`, `/` operators, respecting
-/// parentheses and skipping unary `-` / `+` that appear at the start of
-/// the expression or directly after another operator/keyword/`(`.
+/// parentheses. A sign in front of an operand does not change its type
+/// and is dropped.
 fn split_arithmetic_operands(
   tokens: List(lexer.Token),
 ) -> List(List(lexer.Token)) {
-  split_arithmetic_loop(tokens, 0, None, [], [])
+  split_arithmetic_loop(tokens, 0, [], [])
   |> list.reverse
   |> list.filter(fn(operand) { operand != [] })
 }
@@ -1452,46 +1460,41 @@ fn split_arithmetic_operands(
 fn split_arithmetic_loop(
   tokens: List(lexer.Token),
   depth: Int,
-  prev: Option(lexer.Token),
   current: List(lexer.Token),
   acc: List(List(lexer.Token)),
 ) -> List(List(lexer.Token)) {
   case tokens {
     [] -> [list.reverse(current), ..acc]
     [lexer.LParen as t, ..rest] ->
-      split_arithmetic_loop(rest, depth + 1, Some(t), [t, ..current], acc)
+      split_arithmetic_loop(rest, depth + 1, [t, ..current], acc)
     [lexer.RParen as t, ..rest] ->
-      split_arithmetic_loop(rest, depth - 1, Some(t), [t, ..current], acc)
+      split_arithmetic_loop(rest, depth - 1, [t, ..current], acc)
     [lexer.Operator(op) as t, ..rest]
-      if depth == 0 && { op == "+" || op == "-" || op == "*" || op == "/" }
-    -> {
-      case is_unary_context(prev) {
-        True -> split_arithmetic_loop(rest, depth, Some(t), [t, ..current], acc)
-        False ->
-          split_arithmetic_loop(rest, depth, Some(t), [], [
-            list.reverse(current),
-            ..acc
-          ])
+      if depth == 0 && { op == "+" || op == "-" || op == "/" }
+    ->
+      case current, ends_operand(current) {
+        [], _ -> split_arithmetic_loop(rest, depth, [], acc)
+        _, False -> split_arithmetic_loop(rest, depth, [t, ..current], acc)
+        _, True ->
+          split_arithmetic_loop(rest, depth, [], [list.reverse(current), ..acc])
       }
-    }
-    [lexer.Star as t, ..rest] if depth == 0 ->
-      split_arithmetic_loop(rest, depth, Some(t), [], [
-        list.reverse(current),
-        ..acc
-      ])
-    [t, ..rest] ->
-      split_arithmetic_loop(rest, depth, Some(t), [t, ..current], acc)
+    [lexer.Star, ..rest] if depth == 0 ->
+      split_arithmetic_loop(rest, depth, [], [list.reverse(current), ..acc])
+    [t, ..rest] -> split_arithmetic_loop(rest, depth, [t, ..current], acc)
   }
 }
 
-fn is_unary_context(prev: Option(lexer.Token)) -> Bool {
-  case prev {
-    None -> True
-    Some(lexer.LParen) -> True
-    Some(lexer.Operator(_)) -> True
-    Some(lexer.Keyword(_)) -> True
-    Some(lexer.Comma) -> True
-    _ -> False
+/// Whether the operand read so far, last token first, is complete, so
+/// that a `-` or `+` after it is a binary operator and not a sign. A
+/// keyword that is the whole operand is `NULL` or a column named like a
+/// keyword (`key`, `t.action`); elsewhere it is syntax an expression
+/// follows.
+fn ends_operand(current: List(lexer.Token)) -> Bool {
+  case current {
+    [lexer.Keyword(_)] | [lexer.Keyword(_), lexer.Dot, ..] -> True
+    [lexer.Keyword(_), ..] | [lexer.Operator(_), ..] | [lexer.Comma, ..] | [] ->
+      False
+    [_, ..] -> True
   }
 }
 
@@ -1604,19 +1607,20 @@ fn resolve_column_type_nullable_from_tokens(
   catalog: model.Catalog,
   table_names: List(String),
 ) -> Option(#(model.ScalarType, Bool)) {
-  case tokens {
-    [lexer.Ident(table), lexer.Dot, lexer.Ident(col)] ->
-      case context.find_column(catalog, table, col) {
-        Some(column) -> Some(#(column.scalar_type, column.nullable))
-        None -> None
-      }
-    [lexer.Ident(col)] ->
-      case context.find_column_in_tables(catalog, table_names, col) {
-        Ok(Some(#(_, column))) -> Some(#(column.scalar_type, column.nullable))
-        _ -> None
-      }
+  let found = case tokens {
+    [lexer.Ident(table), lexer.Dot, column] ->
+      column_token_name(column)
+      |> option.then(context.find_column(catalog, table, _))
+    [column] ->
+      column_token_name(column)
+      |> option.then(fn(name) {
+        context.find_column_in_tables(catalog, table_names, name)
+        |> result.unwrap(None)
+        |> option.map(fn(found) { found.1 })
+      })
     _ -> None
   }
+  option.map(found, fn(column) { #(column.scalar_type, column.nullable) })
 }
 
 fn find_top_level_pattern(tokens: List(lexer.Token)) -> TopLevelPattern {

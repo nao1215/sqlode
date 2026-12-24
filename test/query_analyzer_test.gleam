@@ -4463,3 +4463,100 @@ pub fn structure_tokens_reads_every_join_test() {
     query_ir.JoinClause(table_name: "c", alias: None),
   ])
 }
+
+/// The type and nullability of the only result column of `select` over
+/// `t`, whose columns `key` and `action` are named like SQL keywords.
+fn result_type(
+  select: String,
+) -> Result(#(model.ScalarType, Bool), context.AnalysisError) {
+  let naming_ctx = naming.new()
+  let assert Ok(#(catalog, _)) =
+    schema_parser.parse_files(
+      [
+        #(
+          "s.sql",
+          "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, key INTEGER NOT NULL, action REAL);",
+        ),
+      ],
+      model.PostgreSQL,
+    )
+  let assert Ok(queries) =
+    query_parser.parse_file(
+      "q.sql",
+      model.PostgreSQL,
+      naming_ctx,
+      "-- name: Q :many\n" <> select <> " FROM t;",
+    )
+  use analyzed <- result.map(query_analyzer.analyze_queries(
+    model.PostgreSQL,
+    catalog,
+    naming_ctx,
+    queries,
+  ))
+  let assert [
+    model.AnalyzedQuery(
+      result_columns: [
+        model.ScalarResult(model.ResultColumn(scalar_type:, nullable:, ..)),
+      ],
+      ..,
+    ),
+  ] = analyzed
+  #(scalar_type, nullable)
+}
+
+// `generate` never returned for these: an operand that starts with a sign
+// was split into itself and inferred again.
+pub fn sign_before_untypable_operand_is_rejected_test() {
+  use #(expression, reported) <- list.each([
+    #("-my_fn(id)", "my_fn(id)"),
+    #("+my_fn(id)", "my_fn(id)"),
+    #("- - my_fn(id)", "my_fn(id)"),
+    #("-(my_fn(id))", "(my_fn(id))"),
+    #("-app.my_fn(id)", "app.my_fn(id)"),
+    #("-my_fn(id) + 1", "my_fn(id)"),
+    #("2 - -my_fn(id)", "my_fn(id)"),
+    #("coalesce(-my_fn(id), 0)", "my_fn(id)"),
+    #("CASE WHEN id = 1 THEN -my_fn(id) ELSE 2 END", "my_fn(id)"),
+    #("-id::mytype", "id :: mytype"),
+    #("-NULL", "- null"),
+    #("id % -my_fn(id)", "id % - my_fn(id)"),
+    #("id & -id", "id & - id"),
+    #("ARRAY[-my_fn(id)]", "array[- my_fn(id) ]"),
+  ])
+  #(expression, result_type("SELECT " <> expression <> " AS x"))
+  |> should.equal(#(
+    expression,
+    Error(context.UnsupportedExpression(query_name: "Q", expression: reported)),
+  ))
+}
+
+pub fn sign_before_missing_column_reports_the_column_test() {
+  result_type("SELECT -missing AS x")
+  |> should.equal(
+    Error(context.ColumnNotFound(
+      query_name: "Q",
+      table_name: "t",
+      column_name: "missing",
+    )),
+  )
+}
+
+// A column named like a keyword is an operand of the arithmetic, so the
+// sign after it is not a prefix.
+pub fn arithmetic_on_keyword_named_column_test() {
+  use #(expression, scalar_type, nullable) <- list.each([
+    #("key + 1", model.IntType, False),
+    #("key - 1", model.IntType, False),
+    #("key * 2", model.IntType, False),
+    #("1 - key", model.IntType, False),
+    #("-key", model.IntType, False),
+    #("+ -key", model.IntType, False),
+    #("t.key - 1", model.IntType, False),
+    #("-t.key", model.IntType, False),
+    #("action - 1", model.FloatType, True),
+    #("key - -action", model.FloatType, True),
+    #("NULL - key", model.IntType, True),
+  ])
+  #(expression, result_type("SELECT " <> expression <> " AS x"))
+  |> should.equal(#(expression, Ok(#(scalar_type, nullable))))
+}
