@@ -204,6 +204,67 @@ pub fn custom_types_of_one_module_share_an_import_test() {
   ])
 }
 
+// A decoder calls the type's `decode` hook through the module, whether or
+// not a parameter names the type.
+pub fn decode_hook_module_is_imported_test() {
+  let base = block(model.PostgreSQL, model.Native)
+  let block =
+    model.SqlBlock(
+      ..base,
+      overrides: model.Overrides(
+        type_overrides: [
+          model.ColumnOverride(
+            table: "people",
+            column: "name",
+            gleam_type: "app/types.Name",
+            codec: option.Some(model.CodecHooks(
+              encode: "name_to_string",
+              decode: "name_from_string",
+            )),
+          ),
+        ],
+        column_renames: [],
+      ),
+    )
+  let app_imports = fn(source) {
+    imports(source) |> list.filter(string.starts_with(_, "import app/"))
+  }
+  use #(query, in_queries, in_adapter) <- list.each([
+    #(
+      "-- name: ListNames :many\nSELECT name FROM people;",
+      ["import app/types"],
+      ["import app/types"],
+    ),
+    #(
+      "-- name: ListPeople :many\nSELECT sqlode.embed(people) FROM people;",
+      ["import app/types"],
+      ["import app/types"],
+    ),
+    #(
+      "-- name: ByName :many\nSELECT name FROM people WHERE name = $1;",
+      ["import app/types.{type Name}"],
+      ["import app/types"],
+    ),
+    #(
+      "-- name: IdsByName :many\nSELECT id FROM people WHERE name = $1;",
+      ["import app/types.{type Name}"],
+      [],
+    ),
+  ])
+  let file =
+    render(
+      block,
+      "CREATE TABLE people (id INTEGER PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL);",
+      [query],
+    )
+  #(
+    query,
+    app_imports(file("queries.gleam")),
+    app_imports(file("pog_adapter.gleam")),
+  )
+  |> should.equal(#(query, in_queries, in_adapter))
+}
+
 // `queries.gleam` names the parameter types in its `prepare_*` functions.
 pub fn enum_parameter_without_result_imports_models_test() {
   let file =

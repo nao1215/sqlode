@@ -296,6 +296,10 @@ fn render_adapter(
         False -> []
       },
       ["import " <> module_path <> "/queries"],
+      common.custom_type_imports(
+        named: [],
+        decoded: common.result_scalar_types(queries),
+      ),
     ])
 
   let ctx =

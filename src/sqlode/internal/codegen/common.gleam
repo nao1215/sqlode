@@ -161,21 +161,34 @@ fn is_enum_or_set(scalar_type: model.ScalarType) -> Bool {
   }
 }
 
-/// Import statements for the module-qualified custom types among
-/// `scalar_types`, one per module: Gleam rejects a second import of the
-/// same module.
+/// Import statements for the module-qualified custom types a generated
+/// module uses, one per module: Gleam rejects a second import of the
+/// same module. `named` are the types the module spells, which need
+/// `{type ..}`; `decoded` are the types whose `decode` hook it calls
+/// through the module.
 pub fn custom_type_imports(
-  scalar_types: List(model.ScalarType),
+  named named: List(model.ScalarType),
+  decoded decoded: List(model.ScalarType),
 ) -> List(String) {
   let types =
-    list.filter_map(scalar_types, fn(scalar_type) {
+    list.filter_map(named, fn(scalar_type) {
       case scalar_type {
-        model.CustomType(name, option.Some(module), _, _) -> Ok(#(module, name))
+        model.CustomType(name:, module: option.Some(module), ..) ->
+          Ok(#(module, name))
         _ -> Error(Nil)
       }
     })
     |> list.unique
+  let hook_modules =
+    list.filter_map(decoded, fn(scalar_type) {
+      case scalar_type {
+        model.CustomType(module: option.Some(module), codec: option.Some(_), ..) ->
+          Ok(module)
+        _ -> Error(Nil)
+      }
+    })
   list.map(types, fn(entry) { entry.0 })
+  |> list.append(hook_modules)
   |> list.unique
   |> list.sort(string.compare)
   |> list.map(fn(module) {
@@ -184,7 +197,10 @@ pub fn custom_type_imports(
       |> list.sort(string.compare)
       |> list.map(string.append("type ", _))
       |> string.join(", ")
-    "import " <> module <> ".{" <> names <> "}"
+    case names {
+      "" -> "import " <> module
+      _ -> "import " <> module <> ".{" <> names <> "}"
+    }
   })
 }
 
@@ -203,17 +219,13 @@ pub fn result_scalar_types(
   queries: List(model.AnalyzedQuery),
 ) -> List(model.ScalarType) {
   list.flat_map(queries, fn(query) {
-    list.filter_map(query.result_columns, fn(col) {
+    list.flat_map(query.result_columns, fn(col) {
       case col {
-        model.ScalarResult(model.ResultColumn(scalar_type:, ..)) ->
-          Ok(element_type(scalar_type))
+        model.ScalarResult(model.ResultColumn(scalar_type:, ..)) -> [
+          element_type(scalar_type),
+        ]
         model.EmbeddedResult(model.EmbeddedColumn(columns:, ..)) ->
-          list.find_map(columns, fn(c) {
-            case c.scalar_type {
-              model.CustomType(..) -> Ok(c.scalar_type)
-              _ -> Error(Nil)
-            }
-          })
+          list.map(columns, fn(c) { element_type(c.scalar_type) })
       }
     })
   })

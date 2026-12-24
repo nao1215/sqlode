@@ -18,8 +18,10 @@ pub fn render(
   let has_arrays = queries_have_array_params(queries)
 
   let custom_imports =
-    common.param_scalar_types(queries)
-    |> common.custom_type_imports
+    common.custom_type_imports(
+      named: common.param_scalar_types(queries),
+      decoded: [],
+    )
 
   // Enums and sets are declared in `models.gleam` under every mapping.
   // Both `strong` and `rich` mappings qualify rich scalars through

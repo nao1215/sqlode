@@ -87,10 +87,13 @@ pub fn render(
 
   // Module-qualified custom types referenced by `prepare_*` need
   // their own selective `import myapp/types.{type UserId}` line so
-  // the generated signatures compile as written.
+  // the generated signatures compile as written, and the decoders call
+  // `decode` hooks through the module of the type.
   let custom_imports =
-    common.param_scalar_types(queries)
-    |> common.custom_type_imports
+    common.custom_type_imports(
+      named: common.param_scalar_types(queries),
+      decoded: common.result_scalar_types(queries),
+    )
 
   let imports =
     list.flatten([
