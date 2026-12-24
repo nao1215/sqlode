@@ -91,8 +91,6 @@ fn pog_adapter_config() -> AdapterConfig {
 fn pog_decoder(scalar_type: model.ScalarType) -> String {
   case scalar_type {
     model.FloatType -> pog_float_decoder
-    model.ArrayType(element: model.FloatType) ->
-      "decode.list(" <> pog_float_decoder <> ")"
     _ -> type_mapping.scalar_type_to_decoder(model.PostgreSQL, scalar_type)
   }
 }

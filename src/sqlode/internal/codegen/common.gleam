@@ -140,22 +140,22 @@ pub fn has_nullable_result(query: model.AnalyzedQuery) -> Bool {
   })
 }
 
-/// Whether a parameter of any query has a type that `rich` and `strong`
-/// mapping declare in `models.gleam`.
-pub fn params_need_rich_types(
+/// Whether a parameter of any query has a type that is declared in
+/// `models.gleam`: an enum, a set, or a type that `rich` and `strong`
+/// mapping name.
+pub fn params_need_models(
   queries: List(model.AnalyzedQuery),
   type_mapping: model.TypeMapping,
 ) -> Bool {
   param_scalar_types(queries)
-  |> list.any(needs_models_prefix_for_rich_type(_, type_mapping))
-}
-
-pub fn queries_have_enum_params(queries: List(model.AnalyzedQuery)) -> Bool {
-  list.any(param_scalar_types(queries), is_enum_or_set)
+  |> list.any(fn(scalar_type) {
+    is_enum_or_set(scalar_type)
+    || needs_models_prefix_for_rich_type(scalar_type, type_mapping)
+  })
 }
 
 pub fn queries_have_enums(queries: List(model.AnalyzedQuery)) -> Bool {
-  queries_have_enum_params(queries)
+  list.any(param_scalar_types(queries), is_enum_or_set)
   || list.any(result_scalar_types(queries), is_enum_or_set)
 }
 
@@ -166,23 +166,44 @@ fn is_enum_or_set(scalar_type: model.ScalarType) -> Bool {
   }
 }
 
-/// Collect import statements for module-qualified custom types from scalar types.
+/// Import statements for the module-qualified custom types among
+/// `scalar_types`, one per module: Gleam rejects a second import of the
+/// same module.
 pub fn custom_type_imports(
   scalar_types: List(model.ScalarType),
 ) -> List(String) {
-  scalar_types
-  |> list.filter_map(fn(st) {
-    case st {
-      model.CustomType(name, option.Some(module), _, _) ->
-        Ok("import " <> module <> ".{type " <> name <> "}")
-      _ -> Error(Nil)
-    }
-  })
+  let types =
+    list.filter_map(scalar_types, fn(scalar_type) {
+      case scalar_type {
+        model.CustomType(name, option.Some(module), _, _) -> Ok(#(module, name))
+        _ -> Error(Nil)
+      }
+    })
+    |> list.unique
+  list.map(types, fn(entry) { entry.0 })
   |> list.unique
   |> list.sort(string.compare)
+  |> list.map(fn(module) {
+    let names =
+      list.key_filter(types, module)
+      |> list.sort(string.compare)
+      |> list.map(string.append("type ", _))
+      |> string.join(", ")
+    "import " <> module <> ".{" <> names <> "}"
+  })
 }
 
-/// Collect all scalar types from query result columns.
+/// The type a module has to declare or import to spell `scalar_type`:
+/// the element of an array, and any other type itself.
+fn element_type(scalar_type: model.ScalarType) -> model.ScalarType {
+  case scalar_type {
+    model.ArrayType(element) -> element_type(element)
+    _ -> scalar_type
+  }
+}
+
+/// Collect the scalar types of the query result columns. An array counts
+/// as its element type, here and in the two functions below.
 pub fn result_scalar_types(
   queries: List(model.AnalyzedQuery),
 ) -> List(model.ScalarType) {
@@ -190,7 +211,7 @@ pub fn result_scalar_types(
     list.filter_map(query.result_columns, fn(col) {
       case col {
         model.ScalarResult(model.ResultColumn(scalar_type:, ..)) ->
-          Ok(scalar_type)
+          Ok(element_type(scalar_type))
         model.EmbeddedResult(model.EmbeddedColumn(columns:, ..)) ->
           list.find_map(columns, fn(c) {
             case c.scalar_type {
@@ -208,14 +229,14 @@ pub fn param_scalar_types(
   queries: List(model.AnalyzedQuery),
 ) -> List(model.ScalarType) {
   list.flat_map(queries, fn(query) {
-    list.map(query.params, fn(p) { p.scalar_type })
+    list.map(query.params, fn(p) { element_type(p.scalar_type) })
   })
 }
 
 /// Collect all scalar types from catalog tables.
 pub fn catalog_scalar_types(catalog: model.Catalog) -> List(model.ScalarType) {
   list.flat_map(catalog.tables, fn(table) {
-    list.map(table.columns, fn(col) { col.scalar_type })
+    list.map(table.columns, fn(col) { element_type(col.scalar_type) })
   })
 }
 
@@ -399,7 +420,8 @@ pub fn render_row_decoder_body(
 /// The decoder of one column before `decode.optional`. Enums and sets
 /// decode to the generated type, a custom type with codec hooks maps
 /// the primitive through its `decode` hook, and under strong mapping a
-/// rich type is wrapped in its `models` constructor.
+/// rich type is wrapped in its `models` constructor. The elements of an
+/// array decode in the same way.
 fn render_base_decoder(
   scalar_type: model.ScalarType,
   primitive: fn(model.ScalarType) -> String,
@@ -408,6 +430,10 @@ fn render_base_decoder(
   case scalar_type {
     model.EnumType(_) | model.SetType(_) ->
       render_enum_or_set_decoder(scalar_type, primitive)
+    model.ArrayType(element) ->
+      "decode.list("
+      <> render_base_decoder(element, primitive, type_mapping)
+      <> ")"
     model.CustomType(module:, codec: option.Some(hooks), ..) ->
       "decode.map("
       <> primitive(scalar_type)

@@ -416,6 +416,7 @@ fn base_output_files(
   let has_models =
     list.any(analyzed, common.has_result_columns)
     || !list.is_empty(catalog.tables)
+    || common.params_need_models(analyzed, gleam.type_mapping)
 
   let files = [
     writer.GeneratedFile(

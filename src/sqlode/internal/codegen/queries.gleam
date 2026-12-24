@@ -77,13 +77,13 @@ pub fn render(
       list.any(q.params, fn(p) { p.nullable && !p.is_list })
     })
 
-  // Param rich scalars in `prepare_*` signatures flow through
-  // `common.qualified_field_type`, which prefixes them with
+  // Enums, sets and rich scalars in `prepare_*` signatures flow
+  // through `common.qualified_field_type`, which prefixes them with
   // `models.`. `queries.gleam` therefore needs the models import
-  // whenever any prepare-helper references a rich scalar, not only
-  // when the file has row-returning decoders.
-  let needs_models_for_rich_params =
-    common.params_need_rich_types(queries, gleam.type_mapping)
+  // whenever any prepare-helper references one, not only when the
+  // file has row-returning decoders.
+  let params_need_models =
+    common.params_need_models(queries, gleam.type_mapping)
 
   // Module-qualified custom types referenced by `prepare_*` need
   // their own selective `import myapp/types.{type UserId}` line so
@@ -111,7 +111,7 @@ pub fn render(
         True -> ["import " <> module_path <> "/params"]
         False -> []
       },
-      case has_decoders || needs_models_for_rich_params {
+      case has_decoders || params_need_models {
         True -> ["import " <> module_path <> "/models"]
         False -> []
       },

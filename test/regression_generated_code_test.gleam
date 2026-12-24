@@ -1,0 +1,228 @@
+//// Regression tests for generated modules that did not compile or that
+//// compiled with warnings. Each test renders a small schema and query
+//// file and checks that a module imports and declares what it uses, and
+//// nothing else. `integration_test/cases.sh` builds the same shapes with
+//// `--warnings-as-errors`.
+
+import gleam/list
+import gleam/option
+import gleam/string
+import gleeunit/should
+import simplifile
+import sqlode/internal/generate
+import sqlode/internal/model
+import sqlode/internal/naming
+
+const work_dir = "test_output/regression_generated_code_test"
+
+const mood_schema =
+  "CREATE TYPE mood AS ENUM ('happy', 'sad');
+CREATE TABLE people (id INTEGER PRIMARY KEY, ref UUID NOT NULL, mood mood NOT NULL, name TEXT);"
+
+fn block(engine: model.Engine, runtime: model.Runtime) -> model.SqlBlock {
+  model.SqlBlock(
+    name: option.None,
+    engine:,
+    schema: [work_dir <> "/schema.sql"],
+    queries: [work_dir <> "/query.sql"],
+    gleam: model.GleamOutput(
+      out: "src/db",
+      runtime:,
+      type_mapping: model.StringMapping,
+      emit_sql_as_comment: False,
+      emit_exact_table_names: False,
+      omit_unused_models: False,
+      vendor_runtime: False,
+      strict_views: False,
+      query_parameter_limit: option.None,
+    ),
+    overrides: model.empty_overrides(),
+  )
+}
+
+fn with_mapping(
+  block: model.SqlBlock,
+  type_mapping: model.TypeMapping,
+) -> model.SqlBlock {
+  model.SqlBlock(
+    ..block,
+    gleam: model.GleamOutput(..block.gleam, type_mapping:),
+  )
+}
+
+/// Render the block and return a function from file name to content.
+fn render(
+  block: model.SqlBlock,
+  schema: String,
+  queries: List(String),
+) -> fn(String) -> String {
+  let assert Ok(Nil) = simplifile.create_directory_all(work_dir)
+  let assert Ok(Nil) = simplifile.write(work_dir <> "/schema.sql", schema)
+  let assert Ok(Nil) =
+    simplifile.write(work_dir <> "/query.sql", string.join(queries, "\n"))
+  let assert Ok(files) = generate.render_block(naming.new(), block)
+  let _deleted = simplifile.delete(work_dir)
+  fn(name) {
+    let assert Ok(file) = list.find(files, fn(file) { file.path == name })
+      as name
+    file.content
+  }
+}
+
+fn imports(source: String) -> List(String) {
+  string.split(source, "\n")
+  |> list.filter(string.starts_with(_, "import "))
+}
+
+fn assert_contains(source: String, expected: String) -> Nil {
+  #(expected, string.contains(source, expected))
+  |> should.equal(#(expected, True))
+}
+
+// --- Types that a parameter or column only holds in an array ---
+
+pub fn array_of_uuid_parameter_imports_models_test() {
+  use #(mapping, encoded) <- list.each([
+    #(model.RichMapping, "runtime.String"),
+    #(
+      model.StrongMapping,
+      "fn(v) { runtime.String(models.sql_uuid_to_string(v)) }",
+    ),
+  ])
+  let file =
+    block(model.PostgreSQL, model.Raw)
+    |> with_mapping(mapping)
+    |> render(mood_schema, [
+      "-- name: DeleteByRefs :exec\nDELETE FROM people WHERE ref = ANY($1);",
+    ])
+  let params = file("params.gleam")
+  imports(params)
+  |> should.equal([
+    "import gleam/list",
+    "import sqlode/runtime.{type Value}",
+    "import db/models",
+  ])
+  assert_contains(params, "ref: List(models.SqlUuid)")
+  assert_contains(params, "list.map(params.ref, " <> encoded <> ")")
+  imports(file("queries.gleam"))
+  |> should.equal([
+    "import sqlode/runtime", "import db/params", "import db/models",
+  ])
+}
+
+pub fn array_of_enum_parameter_imports_models_test() {
+  let file =
+    block(model.PostgreSQL, model.Raw)
+    |> render(mood_schema, [
+      "-- name: DeleteByMoods :exec\nDELETE FROM people WHERE mood = ANY($1);",
+    ])
+  let params = file("params.gleam")
+  assert_contains(params, "mood: List(models.Mood)")
+  assert_contains(params, "import db/models\n")
+  assert_contains(file("queries.gleam"), "import db/models\n")
+}
+
+pub fn array_column_declares_its_element_type_test() {
+  use #(mapping, declaration, decoder) <- list.each([
+    #(
+      model.RichMapping,
+      "pub type SqlJson =\n  String",
+      "decode.field(0, decode.list(decode.string))",
+    ),
+    #(
+      model.StrongMapping,
+      "pub type SqlJson {\n  SqlJson(String)\n}",
+      "decode.field(0, decode.list(decode.map(decode.string, models.SqlJson)))",
+    ),
+  ])
+  let file =
+    block(model.PostgreSQL, model.Native)
+    |> with_mapping(mapping)
+    |> render("CREATE TABLE logs (events JSON[] NOT NULL);", [
+      "-- name: ListEvents :many\nSELECT events FROM logs;",
+    ])
+  assert_contains(file("models.gleam"), declaration)
+  assert_contains(file("queries.gleam"), decoder)
+  assert_contains(file("pog_adapter.gleam"), decoder)
+}
+
+pub fn array_of_custom_type_parameter_imports_the_type_test() {
+  let base = block(model.PostgreSQL, model.Raw)
+  let file =
+    model.SqlBlock(
+      ..base,
+      overrides: model.Overrides(
+        type_overrides: [
+          model.ColumnOverride(
+            table: "people",
+            column: "id",
+            gleam_type: "app/types.PersonId",
+            codec: option.None,
+          ),
+        ],
+        column_renames: [],
+      ),
+    )
+    |> render(mood_schema, [
+      "-- name: DeleteByIds :exec\nDELETE FROM people WHERE id = ANY($1);",
+    ])
+  use name <- list.each(["params.gleam", "queries.gleam"])
+  assert_contains(file(name), "import app/types.{type PersonId}\n")
+}
+
+pub fn custom_types_of_one_module_share_an_import_test() {
+  let base = block(model.PostgreSQL, model.Raw)
+  let override = fn(column, gleam_type) {
+    model.ColumnOverride(
+      table: "people",
+      column:,
+      gleam_type:,
+      codec: option.None,
+    )
+  }
+  let file =
+    model.SqlBlock(
+      ..base,
+      overrides: model.Overrides(
+        type_overrides: [
+          override("name", "app/types.Name"),
+          override("ref", "app/ref.Ref"),
+          override("id", "app/types.PersonId"),
+        ],
+        column_renames: [],
+      ),
+    )
+    |> render(mood_schema, [
+      "-- name: Rename :exec\nUPDATE people SET name = $1, ref = $2 WHERE id = $3;",
+    ])
+  use name <- list.each(["params.gleam", "queries.gleam", "models.gleam"])
+  imports(file(name))
+  |> list.filter(string.starts_with(_, "import app/"))
+  |> should.equal([
+    "import app/ref.{type Ref}",
+    "import app/types.{type Name, type PersonId}",
+  ])
+}
+
+// `queries.gleam` names the parameter types in its `prepare_*` functions.
+pub fn enum_parameter_without_result_imports_models_test() {
+  let file =
+    block(model.PostgreSQL, model.Raw)
+    |> render(mood_schema, [
+      "-- name: SetMood :exec\nUPDATE people SET mood = $1 WHERE id = $2;",
+    ])
+  let queries = file("queries.gleam")
+  assert_contains(queries, "mood mood: models.Mood")
+  assert_contains(queries, "import db/models\n")
+}
+
+pub fn parameter_type_without_tables_writes_models_test() {
+  let file =
+    block(model.PostgreSQL, model.Raw)
+    |> with_mapping(model.StrongMapping)
+    |> render("CREATE TYPE mood AS ENUM ('happy', 'sad');", [
+      "-- name: Notify :exec\nSELECT pg_notify($1::uuid);",
+    ])
+  assert_contains(file("params.gleam"), "import db/models\n")
+  assert_contains(file("models.gleam"), "pub type SqlUuid {")
+}
