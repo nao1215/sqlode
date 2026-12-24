@@ -456,11 +456,11 @@ pub fn render_pog_adapter_imports_option_constructors_with_query_one_test() {
   |> should.be_true()
 }
 
-pub fn render_pog_adapter_imports_only_option_type_without_query_one_test() {
+pub fn render_pog_adapter_imports_no_option_without_query_one_test() {
   // macro_edge_cases.sql has only `:many` and `:exec` queries (no
-  // `:one`), but its `narg(...)` params make the generated row /
-  // params types reference `Option(...)`. The adapter must import
-  // only the type — emitting `None, Some` would trip the
+  // `:one`). Its `narg(...)` params make params.gleam spell
+  // `Option(...)`, but the adapter names neither the type nor the
+  // constructors, and an import of either would trip the
   // `// DO NOT EDIT` file's unused-import warnings under
   // `warnings_as_errors`. Regression test for #463.
   let naming_ctx = naming.new()
@@ -486,11 +486,8 @@ pub fn render_pog_adapter_imports_only_option_type_without_query_one_test() {
   let analyzed = analyzed_queries("test/fixtures/macro_edge_cases.sql")
   let rendered = adapter.render(naming_ctx, block, analyzed, dict.new())
 
-  string.contains(rendered, "import gleam/option.{type Option}")
-  |> should.be_true()
-  // Negative form: must not pull in the constructors.
-  string.contains(rendered, "import gleam/option.{type Option, None, Some}")
-  |> should.be_false()
+  string.contains(rendered, "gleam/option") |> should.be_false()
+  string.contains(rendered, "Option(") |> should.be_false()
 }
 
 pub fn render_pog_adapter_slice_test() {
@@ -1761,8 +1758,4 @@ pub fn has_result_columns_needs_rows_and_columns_test() {
   common.has_result_columns(query(runtime.One, [column])) |> should.be_true
   common.has_result_columns(query(runtime.One, [])) |> should.be_false
   common.has_result_columns(query(runtime.Exec, [column])) |> should.be_false
-  // An enum in a result column needs the models module even when no
-  // parameter has one.
-  common.queries_have_enums([query(runtime.One, [column])]) |> should.be_true
-  common.queries_have_enums([query(runtime.One, [])]) |> should.be_false
 }

@@ -154,11 +154,6 @@ pub fn params_need_models(
   })
 }
 
-pub fn queries_have_enums(queries: List(model.AnalyzedQuery)) -> Bool {
-  list.any(param_scalar_types(queries), is_enum_or_set)
-  || list.any(result_scalar_types(queries), is_enum_or_set)
-}
-
 fn is_enum_or_set(scalar_type: model.ScalarType) -> Bool {
   case scalar_type {
     model.EnumType(_) | model.SetType(_) -> True

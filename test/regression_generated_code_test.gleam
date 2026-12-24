@@ -253,3 +253,95 @@ CREATE TABLE unused (id INTEGER PRIMARY KEY, flags SET('p', 'q') NOT NULL);"
   #(query, string.contains(models, "UnusedFlags"))
   |> should.equal(#(query, False))
 }
+
+// --- The native adapter imports and defines only what it uses ---
+
+const people_schema = "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT);"
+
+fn adapter_file(engine: model.Engine) -> #(String, String, String) {
+  case engine {
+    model.PostgreSQL -> #("pog_adapter.gleam", "pog", "$1")
+    model.SQLite -> #("sqlight_adapter.gleam", "sqlight", "?")
+    model.MySQL -> #("mysql_adapter.gleam", "shork", "?")
+  }
+}
+
+pub fn adapter_imports_match_each_command_test() {
+  use engine <- list.each([model.PostgreSQL, model.SQLite, model.MySQL])
+  let #(file_name, driver, placeholder) = adapter_file(engine)
+  let where = " WHERE id = " <> placeholder
+  let option_import = "import gleam/option.{type Option, None, Some}"
+  use #(annotation, sql, optional) <- list.each([
+    #(":one", "SELECT id, name FROM people", [option_import]),
+    #(":many", "SELECT id, name FROM people", []),
+    #(":exec", "DELETE FROM people", []),
+    #(":execrows", "DELETE FROM people", []),
+  ])
+  let is_select = string.starts_with(sql, "SELECT")
+  // sqlight returns the rows themselves, so `:many` maps no result.
+  let result_import = case engine, annotation {
+    model.SQLite, ":many" -> []
+    _, _ -> ["import gleam/result"]
+  }
+  let models_import = case is_select {
+    True -> ["import db/models"]
+    False -> []
+  }
+  use has_params <- list.each([True, False])
+  let when_params = fn(lines) {
+    case has_params {
+      True -> lines
+      False -> []
+    }
+  }
+  let query =
+    "-- name: Q "
+    <> annotation
+    <> "\n"
+    <> sql
+    <> string.concat(
+      when_params([
+        where,
+      ]),
+    )
+    <> ";"
+  let adapter =
+    render(block(engine, model.Native), people_schema, [query])(file_name)
+  #(query, imports(adapter))
+  |> should.equal(#(
+    query,
+    list.flatten([
+      ["import gleam/dynamic/decode"],
+      when_params(["import gleam/list"]),
+      result_import,
+      optional,
+      ["import " <> driver, "import sqlode/runtime"],
+      models_import,
+      when_params(["import db/params"]),
+      ["import db/queries"],
+    ]),
+  ))
+  // The helper that converts parameters is private, so it is only
+  // written when a query has parameters.
+  #(query, string.contains(adapter, "fn value_to_" <> driver <> "("))
+  |> should.equal(#(query, has_params))
+  #(query, string.contains(adapter, "fn bit_array_to_shork("))
+  |> should.equal(#(query, has_params && engine == model.MySQL))
+}
+
+pub fn adapter_imports_nothing_for_parameter_types_test() {
+  let nullable_enum =
+    "CREATE TYPE mood AS ENUM ('happy', 'sad');
+CREATE TABLE people (id INTEGER PRIMARY KEY, mood mood);"
+  let file =
+    block(model.PostgreSQL, model.Native)
+    |> render(nullable_enum, [
+      "-- name: AddPerson :exec\nINSERT INTO people (id, mood) VALUES ($1, $2);",
+    ])
+  imports(file("pog_adapter.gleam"))
+  |> should.equal([
+    "import gleam/dynamic/decode", "import gleam/list", "import gleam/result",
+    "import pog", "import sqlode/runtime", "import db/params",
+    "import db/queries",
+  ])
+}
