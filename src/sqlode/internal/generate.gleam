@@ -506,9 +506,9 @@ fn read_runtime_source() -> Result(String, Nil) {
 /// actually references. A table is "used" when at least one analysed
 /// query names it as a `source_table` on a scalar result column, lists
 /// it via `EmbeddedResult`, or is carried by a `table_matches` alias
-/// (SELECT * on an exact table). An enum is "used" when one of the
-/// retained tables owns a column of that enum type, or when a query
-/// result column / parameter has that enum type.
+/// (SELECT * on an exact table). An enum or MySQL SET is "used" when one
+/// of the retained tables owns a column of that type, or when a query
+/// result column / parameter has it.
 fn prune_catalog_to_used(
   catalog: model.Catalog,
   queries: List(model.AnalyzedQuery),
@@ -572,9 +572,11 @@ fn collect_referenced_enums(
   |> list.unique
 }
 
+/// The name of the enum or SET that `scalar_type`, or the element of an
+/// array, is declared by.
 fn enum_name(scalar_type: model.ScalarType) -> Result(String, Nil) {
   case scalar_type {
-    model.EnumType(name) -> Ok(name)
+    model.EnumType(name) | model.SetType(name) -> Ok(name)
     model.ArrayType(inner) -> enum_name(inner)
     _ -> Error(Nil)
   }

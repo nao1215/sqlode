@@ -226,3 +226,30 @@ pub fn parameter_type_without_tables_writes_models_test() {
   assert_contains(file("params.gleam"), "import db/models\n")
   assert_contains(file("models.gleam"), "pub type SqlUuid {")
 }
+
+// --- omit_unused_models ---
+
+pub fn omit_unused_models_keeps_used_set_types_test() {
+  let schema =
+    "CREATE TABLE posts (id INTEGER PRIMARY KEY, tags SET('red', 'green') NOT NULL, state ENUM('on', 'off') NOT NULL);
+CREATE TABLE unused (id INTEGER PRIMARY KEY, flags SET('p', 'q') NOT NULL);"
+  let base = block(model.MySQL, model.Raw)
+  let block =
+    model.SqlBlock(
+      ..base,
+      gleam: model.GleamOutput(..base.gleam, omit_unused_models: True),
+    )
+  use query <- list.each([
+    "-- name: ListTags :many\nSELECT tags FROM posts;",
+    // Only the table record names the type.
+    "-- name: ListIds :many\nSELECT id FROM posts;",
+    // Only a parameter names the type.
+    "-- name: SetTags :exec\nUPDATE posts SET tags = ? WHERE id = ?;",
+    "-- name: ByTags :many\nSELECT 1 AS one FROM posts WHERE tags IN (sqlode.slice(tags));",
+  ])
+  let models = render(block, schema, [query])("models.gleam")
+  assert_contains(models, "pub type PostsTagsValue {")
+  assert_contains(models, "import gleam/list as mysql_set_list")
+  #(query, string.contains(models, "UnusedFlags"))
+  |> should.equal(#(query, False))
+}

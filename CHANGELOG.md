@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `generate` and `verify` never finished on a result column with a sign in front of something sqlode cannot type, such as `SELECT -my_fn(id)` or `SELECT -missing`. They stop with SQD4007 or SQD4002 now, as they do without the sign. Arithmetic on a column named like a SQL keyword hung in the same way, so `SELECT key + 1` and `SELECT -action` are typed from the column now.
 - Generated code that did not compile because a type was not imported or not declared. `WHERE ref = ANY($1)` with `type_mapping: rich` or `strong` used `models.SqlUuid` in `params.gleam` without importing `models`, and so did an enum compared with `ANY`. An enum or SET parameter in a query without result columns, such as `UPDATE people SET mood = $1`, did the same in `queries.gleam`. A `JSON[]` or `UUID[]` column whose element type appeared nowhere else had no `SqlJson` or `SqlUuid` type in `models.gleam`, and `strong` mapping decoded such an array into plain strings.
 - Two `overrides.types` entries whose types come from the same module imported that module twice, which Gleam rejects. They share one import now, and a custom type used only inside an array is imported.
+- With `omit_unused_models: true`, `models.gleam` left out the type of every MySQL SET column, also when a query or a kept table used it, so the generated code did not compile. A SET type is kept when it is used, as an ENUM type already was.
 
 ## [0.38.0] - 2026-12-02
 
