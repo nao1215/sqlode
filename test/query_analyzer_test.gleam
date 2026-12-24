@@ -4463,3 +4463,233 @@ pub fn structure_tokens_reads_every_join_test() {
     query_ir.JoinClause(table_name: "c", alias: None),
   ])
 }
+
+/// The type and nullability of the only result column of `select` over
+/// `t`, whose columns `key` and `action` are named like SQL keywords.
+fn result_type(
+  select: String,
+) -> Result(#(model.ScalarType, Bool), context.AnalysisError) {
+  let naming_ctx = naming.new()
+  let assert Ok(#(catalog, _)) =
+    schema_parser.parse_files(
+      [
+        #(
+          "s.sql",
+          "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, key INTEGER NOT NULL, action REAL);",
+        ),
+      ],
+      model.PostgreSQL,
+    )
+  let assert Ok(queries) =
+    query_parser.parse_file(
+      "q.sql",
+      model.PostgreSQL,
+      naming_ctx,
+      "-- name: Q :many\n" <> select <> " FROM t;",
+    )
+  use analyzed <- result.map(query_analyzer.analyze_queries(
+    model.PostgreSQL,
+    catalog,
+    naming_ctx,
+    queries,
+  ))
+  let assert [
+    model.AnalyzedQuery(
+      result_columns: [
+        model.ScalarResult(model.ResultColumn(scalar_type:, nullable:, ..)),
+      ],
+      ..,
+    ),
+  ] = analyzed
+  #(scalar_type, nullable)
+}
+
+// `generate` never returned for these: an operand that starts with a sign
+// was split into itself and inferred again.
+pub fn sign_before_untypable_operand_is_rejected_test() {
+  use #(expression, reported) <- list.each([
+    #("-my_fn(id)", "my_fn(id)"),
+    #("+my_fn(id)", "my_fn(id)"),
+    #("- - my_fn(id)", "my_fn(id)"),
+    #("-(my_fn(id))", "(my_fn(id))"),
+    #("-app.my_fn(id)", "app.my_fn(id)"),
+    #("-my_fn(id) + 1", "my_fn(id)"),
+    #("2 - -my_fn(id)", "my_fn(id)"),
+    #("coalesce(-my_fn(id), 0)", "my_fn(id)"),
+    #("CASE WHEN id = 1 THEN -my_fn(id) ELSE 2 END", "my_fn(id)"),
+    #("-id::mytype", "id :: mytype"),
+    #("-NULL", "- null"),
+    #("id % -my_fn(id)", "id % - my_fn(id)"),
+    #("id & -id", "id & - id"),
+    #("ARRAY[-my_fn(id)]", "array[- my_fn(id) ]"),
+  ])
+  #(expression, result_type("SELECT " <> expression <> " AS x"))
+  |> should.equal(#(
+    expression,
+    Error(context.UnsupportedExpression(query_name: "Q", expression: reported)),
+  ))
+}
+
+pub fn sign_before_missing_column_reports_the_column_test() {
+  result_type("SELECT -missing AS x")
+  |> should.equal(
+    Error(context.ColumnNotFound(
+      query_name: "Q",
+      table_name: "t",
+      column_name: "missing",
+    )),
+  )
+}
+
+// A column named like a keyword is an operand of the arithmetic, so the
+// sign after it is not a prefix.
+pub fn arithmetic_on_keyword_named_column_test() {
+  use #(expression, scalar_type, nullable) <- list.each([
+    #("key + 1", model.IntType, False),
+    #("key - 1", model.IntType, False),
+    #("key * 2", model.IntType, False),
+    #("1 - key", model.IntType, False),
+    #("-key", model.IntType, False),
+    #("+ -key", model.IntType, False),
+    #("t.key - 1", model.IntType, False),
+    #("-t.key", model.IntType, False),
+    #("action - 1", model.FloatType, True),
+    #("key - -action", model.FloatType, True),
+    #("NULL - key", model.IntType, True),
+    #("max(action)", model.FloatType, True),
+    #("pg_catalog.max(action)", model.FloatType, True),
+  ])
+  #(expression, result_type("SELECT " <> expression <> " AS x"))
+  |> should.equal(#(expression, Ok(#(scalar_type, nullable))))
+}
+
+/// The parameters and result columns of `sql` over `t`.
+fn analyze_over_t(
+  sql: String,
+) -> Result(
+  #(List(#(String, model.ScalarType)), List(#(model.ScalarType, Bool))),
+  context.AnalysisError,
+) {
+  let naming_ctx = naming.new()
+  let assert Ok(#(catalog, _)) =
+    schema_parser.parse_files(
+      [#("s.sql", "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);")],
+      model.PostgreSQL,
+    )
+  let assert Ok(queries) =
+    query_parser.parse_file(
+      "q.sql",
+      model.PostgreSQL,
+      naming_ctx,
+      "-- name: Q :many\n" <> sql <> ";",
+    )
+  use analyzed <- result.map(query_analyzer.analyze_queries(
+    model.PostgreSQL,
+    catalog,
+    naming_ctx,
+    queries,
+  ))
+  let assert [query] = analyzed
+  #(
+    list.map(query.params, fn(p) { #(p.field_name, p.scalar_type) }),
+    list.filter_map(query.result_columns, fn(item) {
+      case item {
+        model.ScalarResult(column) -> Ok(#(column.scalar_type, column.nullable))
+        model.EmbeddedResult(..) -> Error(Nil)
+      }
+    }),
+  )
+}
+
+// The arguments of a schema-qualified call used to run on to the end of
+// the expression, so whatever followed the call was lost.
+pub fn schema_qualified_call_ends_at_its_parenthesis_test() {
+  let parse = fn(sql) {
+    expr_parser.parse_expr(
+      lexer.tokenize(sql, model.PostgreSQL),
+      model.PostgreSQL,
+    )
+  }
+  let assert query_ir.Binary(
+    op: "=",
+    left: query_ir.Func(schema: Some("app"), name: "f", args:, ..),
+    right: query_ir.NumberLit(value: "1"),
+  ) = parse("app.f(id, name) = 1")
+  args
+  |> should.equal([
+    query_ir.FuncArg(query_ir.ColumnRef(None, "id")),
+    query_ir.FuncArg(query_ir.ColumnRef(None, "name")),
+  ])
+  let assert query_ir.Func(schema: Some("app"), args: [], ..) = parse("app.f()")
+  let assert query_ir.Func(
+    schema: Some("app"),
+    distinct: True,
+    filter: Some(_),
+    over: Some(_),
+    ..,
+  ) = parse("app.f(DISTINCT id) FILTER (WHERE id = 1) OVER (ORDER BY id)")
+  let assert query_ir.Func(schema: None, ..) = parse("f(id)")
+  use quoted <- list.each([
+    "\"app\".f(id)",
+    "app.\"f\"(id)",
+    "\"App\".\"F\"(id)",
+  ])
+  let assert query_ir.Func(schema: Some("app"), name: "f", args: [_], ..) =
+    parse(quoted)
+}
+
+pub fn schema_qualified_call_in_result_column_test() {
+  use #(expression, scalar_type, nullable) <- list.each([
+    #("pg_catalog.length(name) || 'a'", model.StringType, True),
+    #("pg_catalog.length(name) + 1", model.IntType, True),
+    #("pg_catalog.count(*) > 1", model.BoolType, False),
+    #("pg_catalog.length(name) IS NULL", model.BoolType, False),
+    #("pg_catalog.max(id)::text", model.StringType, True),
+    #("pg_catalog.length(name)", model.IntType, True),
+    #("\"pg_catalog\".length(name)", model.IntType, True),
+    #("pg_catalog.count(*) FILTER (WHERE id = 1)", model.IntType, False),
+    #("pg_catalog.row_number() OVER (ORDER BY id)", model.IntType, False),
+  ])
+  #(expression, analyze_over_t("SELECT " <> expression <> " AS x FROM t"))
+  |> should.equal(#(expression, Ok(#([], [#(scalar_type, nullable)]))))
+}
+
+// A parameter compared with a schema-qualified call over one column got
+// the column's type, whatever the function returns.
+pub fn parameter_compared_with_schema_qualified_call_test() {
+  use #(predicate, params) <- list.each([
+    #("pg_catalog.lower(name) = $1", [#("name", model.StringType)]),
+    #("$1 = pg_catalog.lower(name)", [#("name", model.StringType)]),
+    #("pg_catalog.length(name) = $1", [#("name", model.IntType)]),
+    #("pg_catalog.length(name) > $1 AND id = $2", [
+      #("name", model.IntType),
+      #("id", model.IntType),
+    ]),
+    #("pg_catalog.length(name) IN ($1, $2)", [
+      #("name", model.IntType),
+      #("name", model.IntType),
+    ]),
+    #("pg_catalog.length(name) BETWEEN $1 AND $2", [
+      #("name", model.IntType),
+      #("name", model.IntType),
+    ]),
+    #("pg_catalog.length(name) = ANY($1)", [
+      #("name", model.ArrayType(model.IntType)),
+    ]),
+    #("pg_catalog.length(name) + $1 > 3", [#("name", model.IntType)]),
+    #("pg_catalog.lower(name) LIKE $1", [#("name", model.StringType)]),
+    #("pg_catalog.to_date(name) = $1", [#("name", model.DateType)]),
+    #("pg_catalog.abs(id) = $1", [#("id", model.IntType)]),
+    // What app.slug returns is not known, so the column's type stays.
+    #("app.slug(name) = $1", [#("name", model.StringType)]),
+    #("app.slug(t.name) = $1 OR id = $2", [
+      #("name", model.StringType),
+      #("id", model.IntType),
+    ]),
+    #("pg_catalog.count(*) FILTER (WHERE id = $1) = 0", [#("id", model.IntType)]),
+  ])
+  let analyzed =
+    analyze_over_t("SELECT id FROM t WHERE " <> predicate)
+    |> result.map(fn(pair) { pair.0 })
+  #(predicate, analyzed) |> should.equal(#(predicate, Ok(params)))
+}

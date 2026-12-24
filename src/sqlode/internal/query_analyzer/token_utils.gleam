@@ -371,6 +371,9 @@ pub type EqualityMatch {
     column_name: String,
     table_qualifier: Option(String),
     placeholder: String,
+    /// The function called on the column, when the placeholder is
+    /// matched with `app.slug(col)` and not with the column itself.
+    function: Option(String),
   )
 }
 
@@ -385,6 +388,7 @@ pub fn column_match(
     column_name: naming.normalize_identifier(column),
     table_qualifier: option.map(table, string.lowercase),
     placeholder:,
+    function: None,
   )
 }
 

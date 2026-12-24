@@ -1,0 +1,93 @@
+# One sql block per module. A type or helper that a module needs is often
+# also needed by another query of the same file, which hides a missing or an
+# unused import, so every module here is generated from a single query.
+version: "2"
+sql:
+  - schema: "db/people.sql"
+    queries: "db/pg_array_param.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_array_param"
+        type_mapping: "strong"
+  - schema: "db/people.sql"
+    queries: "db/pg_enum_array_param.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_enum_array_param"
+  - schema: "db/people.sql"
+    queries: "db/pg_enum_param.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_enum_param"
+        runtime: "native"
+  - schema: "db/people.sql"
+    queries: "db/pg_array_column.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_array_column"
+        runtime: "native"
+        type_mapping: "strong"
+  - schema: "db/people.sql"
+    queries: "db/pg_nullable_param.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_nullable_param"
+        runtime: "native"
+  - schema: "db/people.sql"
+    queries: "db/pg_decode_hook.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_decode_hook"
+        runtime: "native"
+    overrides:
+      types:
+        - column: "people.id"
+          gleam_type: "app/types.PersonId"
+        - column: "people.nickname"
+          gleam_type: "app/types.Nickname"
+          encode: "nickname_to_string"
+          decode: "nickname_from_string"
+  - schema: "db/people.sql"
+    queries: "db/pg_decode_hook_only.sql"
+    engine: "postgresql"
+    gen:
+      gleam:
+        out: "src/pg_decode_hook_only"
+        runtime: "native"
+    overrides:
+      types:
+        - column: "people.id"
+          gleam_type: "app/types.PersonId"
+        - column: "people.nickname"
+          gleam_type: "app/types.Nickname"
+          encode: "nickname_to_string"
+          decode: "nickname_from_string"
+  - schema: "db/posts.sql"
+    queries: "db/mysql_set_column.sql"
+    engine: "mysql"
+    gen:
+      gleam:
+        out: "src/mysql_set_column"
+        runtime: "native"
+        omit_unused_models: true
+  - schema: "db/posts.sql"
+    queries: "db/mysql_set_param.sql"
+    engine: "mysql"
+    gen:
+      gleam:
+        out: "src/mysql_set_param"
+        runtime: "native"
+        omit_unused_models: true
+  - schema: "db/notes.sql"
+    queries: "db/sqlite_many.sql"
+    engine: "sqlite"
+    gen:
+      gleam:
+        out: "src/sqlite_many"
+        runtime: "native"

@@ -57,7 +57,7 @@ pub fn render(
       common.result_scalar_types(queries),
       common.catalog_scalar_types(catalog),
     ])
-    |> common.custom_type_imports
+    |> common.custom_type_imports(named: _, decoded: [])
 
   let set_imports = case has_mysql_set(catalog) {
     True -> [

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `generate` and `verify` never finished on a result column with a sign in front of something sqlode cannot type, such as `SELECT -my_fn(id)` or `SELECT -missing`. They stop with SQD4007 or SQD4002 now, as they do without the sign. Arithmetic on a column named like a SQL keyword hung in the same way, so `SELECT key + 1` and `SELECT -action` are typed from the column now.
+- Generated code that did not compile because a type was not imported or not declared. `WHERE ref = ANY($1)` with `type_mapping: rich` or `strong` used `models.SqlUuid` in `params.gleam` without importing `models`, and so did an enum compared with `ANY`. An enum or SET parameter in a query without result columns, such as `UPDATE people SET mood = $1`, did the same in `queries.gleam`. A `JSON[]` or `UUID[]` column whose element type appeared nowhere else had no `SqlJson` or `SqlUuid` type in `models.gleam`, and `strong` mapping decoded such an array into plain strings.
+- Two `overrides.types` entries whose types come from the same module imported that module twice, which Gleam rejects. They share one import now, and a custom type used only inside an array is imported.
+- A custom type with `encode` and `decode` hooks from a module, such as `gleam_type: app/types.Name`, did not compile when a query returned it, because `queries.gleam` and the native adapter called `types.name_from_string` without importing `app/types`.
+- With `omit_unused_models: true`, `models.gleam` left out the type of every MySQL SET column, also when a query or a kept table used it, so the generated code did not compile. A SET type is kept when it is used, as an ENUM type already was.
+- The adapters that `runtime: native` generates no longer make the compiler warn, which failed a build with `--warnings-as-errors`. They imported `models` for an enum parameter, `gleam/option` for a nullable column or parameter and, with sqlight, `gleam/result` for `:many` queries, all unused, and defined `value_to_pog` or its sqlight and shork counterpart when no query had a parameter.
+- MySQL `ALTER TABLE ... MODIFY` and `CHANGE` with a type sqlode does not know, or without a type, turned the column into a `String` without a message. They stop with SQD2003 now, as `CREATE TABLE` does with the same type. `NATIONAL VARCHAR` and `NATIONAL CHAR` are known types.
+- `ALTER TABLE` skipped `MODIFY`, `CHANGE` and `ALTER COLUMN` of a column named like a SQL keyword, such as `action` or `key`, and `MODIFY COLUMN IF EXISTS`, so the generated code kept the old type.
+- A MySQL ENUM or SET column that a later migration defines again generated its Gleam type twice, which did not compile. The last definition is used.
+- The arguments of a schema-qualified call ran on to the end of the expression, so what followed the call was ignored. `pg_catalog.length(name) || 'a'` was typed as `Int`, and `pg_catalog.count(*) FILTER (WHERE id = $1)` stopped with SQD4003. A schema-qualified call reads like the same call without the schema now, also with quoted names.
+- A parameter compared with a schema-qualified call on a column takes the type the function returns, so `$1` in `pg_catalog.length(name) = $1` is an `Int` and not the `String` of `name`. For a function sqlode does not know, it keeps the column's type as before.
+
 ## [0.38.0] - 2026-12-02
 
 ### Fixed

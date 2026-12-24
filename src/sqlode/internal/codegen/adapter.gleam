@@ -25,9 +25,9 @@ type AdapterConfig {
     render_exec_last_id: fn(List(model.QueryParam)) -> List(String),
     /// Gleam source text for a `value_to_<driver>` helper that converts
     /// a `runtime.Value` into this driver's parameter type. Emitted
-    /// once per adapter file; each generated query function folds
-    /// `runtime.prepare(q, p)` through this helper instead of
-    /// re-encoding parameters per call.
+    /// once per adapter file whose queries have parameters; each
+    /// generated query function folds `runtime.prepare(q, p)` through
+    /// this helper instead of re-encoding parameters per call.
     value_to_driver_helper: String,
     /// Decoder source text that `render_adapter_exec_rows` passes
     /// through to `render_query_call`. pog reads the affected-row count
@@ -91,8 +91,6 @@ fn pog_adapter_config() -> AdapterConfig {
 fn pog_decoder(scalar_type: model.ScalarType) -> String {
   case scalar_type {
     model.FloatType -> pog_float_decoder
-    model.ArrayType(element: model.FloatType) ->
-      "decode.list(" <> pog_float_decoder <> ")"
     _ -> type_mapping.scalar_type_to_decoder(model.PostgreSQL, scalar_type)
   }
 }
@@ -242,7 +240,20 @@ fn render_adapter(
 
   let has_params = list.any(queries, fn(q) { !list.is_empty(q.params) })
 
-  let has_enums = common.queries_have_enums(queries)
+  let has_one =
+    list.any(queries, fn(query) {
+      query.base.command == model.Command(runtime.One)
+    })
+
+  // The lines that turn a call's result into the return value go through
+  // `result`, except that sqlight needs none for `:many`.
+  let maps_result = case config.many_result {
+    [] ->
+      list.any(queries, fn(query) {
+        query.base.command != model.Command(runtime.Many)
+      })
+    [_, ..] -> True
+  }
 
   // `list.fold` (pog, shork) and `list.map` (sqlight) appear only in
   // query functions that take parameters, so the list module is
@@ -262,13 +273,21 @@ fn render_adapter(
         True -> ["import gleam/list"]
         False -> []
       },
-      ["import gleam/result"],
-      adapter_option_import(queries),
+      case maps_result {
+        True -> ["import gleam/result"]
+        False -> []
+      },
+      // Only a `:one` function names `Option`: nullable columns and
+      // parameters are spelled in the models and params modules.
+      case has_one {
+        True -> ["import gleam/option.{type Option, None, Some}"]
+        False -> []
+      },
       [config.library_import],
       // Every generated query function calls `runtime.prepare`, so the
       // runtime import is always required.
       ["import " <> common.runtime_import_path(gleam)],
-      case has_results || has_enums {
+      case has_results {
         True -> ["import " <> module_path <> "/models"]
         False -> []
       },
@@ -277,6 +296,10 @@ fn render_adapter(
         False -> []
       },
       ["import " <> module_path <> "/queries"],
+      common.custom_type_imports(
+        named: [],
+        decoded: common.result_scalar_types(queries),
+      ),
     ])
 
   let ctx =
@@ -294,9 +317,13 @@ fn render_adapter(
     |> list.map(render_adapter_function(ctx, _))
     |> string.join("\n\n")
 
-  let helper = config.value_to_driver_helper
+  // The helper is private and only called to bind parameters.
+  let helper = case has_params {
+    True -> ["", config.value_to_driver_helper]
+    False -> []
+  }
 
-  string.join(list.flatten([imports, ["", helper, "", functions]]), "\n")
+  string.join(list.flatten([imports, helper, ["", functions]]), "\n")
 }
 
 fn render_adapter_function(
@@ -612,35 +639,4 @@ fn render_first_or_zero(param: String, rows_expr: String) -> List(String) {
     "    }",
     "  })",
   ]
-}
-
-/// Emit a `gleam/option` import line tailored to what the generated
-/// adapter actually references. The `Option` type is needed
-/// whenever any param / result column is nullable or whenever any
-/// query is `One` (the wrapper returns
-/// `Option(Row)`); the `None` / `Some` constructors are only
-/// referenced by the `One` row-list match
-/// (`[row, ..] -> Some(row)` / `[] -> None`). Pulling unused
-/// constructors into the import trips `gleam build`'s unused-import
-/// warnings under `warnings_as_errors`, which downstream users
-/// cannot fix because the file is `// DO NOT EDIT`.
-fn adapter_option_import(queries: List(model.AnalyzedQuery)) -> List(String) {
-  let needs_constructors =
-    list.any(queries, adapter_query_uses_option_constructors)
-  case needs_constructors, adapter_needs_option_type(queries) {
-    True, _ -> ["import gleam/option.{type Option, None, Some}"]
-    False, True -> ["import gleam/option.{type Option}"]
-    False, False -> []
-  }
-}
-
-fn adapter_needs_option_type(queries: List(model.AnalyzedQuery)) -> Bool {
-  list.any(queries, fn(query) {
-    common.has_nullable_result(query)
-    || list.any(query.params, fn(param) { param.nullable })
-  })
-}
-
-fn adapter_query_uses_option_constructors(query: model.AnalyzedQuery) -> Bool {
-  model.generated_command(query.base.command) == Ok(runtime.One)
 }

@@ -85,6 +85,24 @@ scenarios:
               - models.gleam
               - runtime.gleam
 
+  - name: modules generated from a single query build without warnings
+    steps:
+      - run:
+          command: ./spec/support/run_integration_case.sh case_compile_modules "${workdir}/integration"
+      - assert:
+          exit_code: 0
+          stdout:
+            contains: "PASS: single-query modules"
+      - assert:
+          dir:
+            path: integration/integration_compile_modules/src/mysql_set_column
+            exists: true
+            contains:
+              - params.gleam
+              - queries.gleam
+              - models.gleam
+              - mysql_adapter.gleam
+
   - name: sqlite real database case generates builds and tests
     steps:
       - run:

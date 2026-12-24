@@ -556,6 +556,28 @@ pub fn classify_function(lowered_name: String) -> FunctionClass {
   }
 }
 
+/// The type a function returns when it is called on a value of type
+/// `argument` alone. A function sqlode does not know is taken to return
+/// what it is given.
+pub fn return_type(
+  lowered_name: String,
+  argument: model.ScalarType,
+) -> model.ScalarType {
+  case classify_function(lowered_name) {
+    FnCount | FnWindowInt | FnLength -> model.IntType
+    FnAvg | FnWindowFloat -> model.FloatType
+    FnString -> model.StringType
+    FnDatetime -> datetime_return_type(lowered_name)
+    FnAggregateInner
+    | FnWindowFirstArg
+    | FnCoalesce
+    | FnGreatestLeast
+    | FnMath
+    | FnNullif
+    | FnUnknown -> argument
+  }
+}
+
 /// The type a function of class `FnDatetime` returns.
 pub fn datetime_return_type(lowered: String) -> model.ScalarType {
   case lowered {

@@ -84,7 +84,7 @@ A `CREATE TABLE` statement could not be parsed. The message names the file and w
 
 ## SQD2003
 
-A column definition inside `CREATE TABLE` could not be parsed. The message names the table and the column text.
+A column definition inside `CREATE TABLE` or `ALTER TABLE` could not be parsed. The message names the table and the column text.
 
 ## SQD2004
 

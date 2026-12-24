@@ -114,6 +114,43 @@ YAML
   echo "PASS: $_icv_label"
 }
 
+# Builds the modules of integration_test/fixtures/modules: small sql
+# blocks for shapes whose generated module once missed an import or a
+# type, or had one it did not use.
+case_compile_modules() {
+  _icm_label="single-query modules"
+  _icm_dir="$INTEGRATION_TMP_BASE/integration_compile_modules"
+
+  echo ""
+  echo "--- $_icm_label ---"
+
+  integration_clean "$_icm_dir"
+  mkdir -p "$_icm_dir"
+  cp -R "$PROJECT_ROOT/integration_test/fixtures/modules/." "$_icm_dir"
+  _integration_write_manifest "$_icm_dir"
+
+  cat > "$_icm_dir/gleam.toml" <<TOML
+name = "integration_compile_modules"
+version = "0.1.0"
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+pog = ">= 4.0.0 and < 5.0.0"
+sqlight = ">= 1.0.0 and < 2.0.0"
+shork = ">= 1.0.0 and < 2.0.0"
+sqlode = { path = "$PROJECT_ROOT" }
+TOML
+
+  echo "Generating code..."
+  integration_generate "$_icm_dir"
+
+  echo "Building generated project..."
+  integration_build "$_icm_dir"
+
+  echo "PASS: $_icm_label"
+}
+
 case_sqlite_basic() {
   run_integration_case \
     label="SQLite real database" \
@@ -275,6 +312,7 @@ ALL_INTEGRATION_CASES="
   case_compile_complex
   case_compile_all_types
   case_compile_vendor_runtime
+  case_compile_modules
   case_sqlite_basic
   case_sqlite_extended
   case_sqlite_advanced
